@@ -408,6 +408,8 @@ class MotionPlanner final {
   TimeOptTrajectory timeopt_trajectory() const;
   /** Report whether the last TimeOpt pass rejected any seed for exceeding interpolation_buffer_size. */
   TimeOptCapacityDiagnostics last_timeopt_capacity_diagnostics() const;
+  /** Per-seed outcomes from the last TimeOpt rank, for failure reporting. */
+  std::vector<TimeOptCandidateDiagnostics> last_timeopt_candidate_diagnostics() const;
   void set_execution_speed_scale(float scale);
 
   /** Validate sampled states using this planner's model, scene, and streams. */
@@ -420,12 +422,24 @@ class MotionPlanner final {
   void validate_configurations(const float *positions, int count, uint8_t *violations,
                                cudaStream_t stream = nullptr) const;
 
+  /** Check independent stationary configurations with environment geometry excluded.
+   * Uses the same CUDA buffer contract, self collision, joint and effort limits as
+   * validate_configurations().
+   */
+  void validate_configurations_self_only(const float *positions, int count, uint8_t *violations,
+                                         cudaStream_t stream = nullptr) const;
+
   /** Classify CUDA positions [count, dof] with the RRT state checks.
    * Writes one byte per state to CUDA feasible, 1 for valid and 0 otherwise.
    * Input and output must stay alive until stream completes.
    */
   void classify_configurations(const float *positions, int count, uint8_t *feasible,
                                cudaStream_t stream = nullptr) const;
+  /** Diagnose one CUDA position [dof] with the RRT state checks.
+   * Synchronizes the stream and returns the results on the host.
+   */
+  RrtStateDiagnostics diagnose_rrt_state(const float* position,
+                                        cudaStream_t stream = nullptr) const;
   /** Create private IK workspace sharing this planner's live robot and Scene. */
   std::unique_ptr<InverseKinematics> create_inverse_kinematics(
       const InverseKinematicsConfig& config) const;

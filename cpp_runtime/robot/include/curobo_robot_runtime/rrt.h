@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "curobo_robot_runtime/attachment.h"
 #include "curobo_robot_runtime/api.h"
@@ -24,6 +25,24 @@ struct RrtDiagnostics {
   bool trees_connected{false};
   /** Largest waypoint count among successful paths, when queried through MotionPlanner. */
   int max_path_points{0};
+};
+
+enum class RrtJointViolationKind { POSITION, EFFORT };
+
+struct RrtJointViolation {
+  RrtJointViolationKind kind;
+  int joint_index;
+  float value;
+  float lower;
+  float upper;
+};
+
+/** Results of the same predicates used to admit an RRT state. */
+struct RrtStateDiagnostics {
+  bool feasible{false};
+  float world_collision_cost{0.0F};
+  float self_collision_cost{0.0F};
+  std::vector<RrtJointViolation> joint_violations;
 };
 
 class Scene;

@@ -1695,6 +1695,61 @@ void RrtRuntime::classify_configurations(const float* positions, int count,
   }
 }
 
+RrtStateDiagnostics RrtRuntime::diagnose_state(
+    const float* position, cudaStream_t cuda_stream) const {
+  if (!position) {
+    throw std::invalid_argument("RRT diagnostics require a CUDA position");
+  }
+  CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
+  refresh_scene_graphs();
+
+  const int dof = manifest_.num_dof;
+  const size_t dof_bytes = static_cast<size_t>(dof) * sizeof(float);
+  const bool effort_active = config_.check_effort_limits;
+  RrtStateDiagnostics result;
+  uint8_t feasible = 0;
+  std::vector<float> positions(dof), position_lower(dof), position_upper(dof);
+  std::vector<float> effort(effort_active ? dof : 0);
+  std::vector<float> effort_bounds(effort.size() * 2);
+  const auto read = [&](void* host, CUdeviceptr device, size_t bytes) {
+    CRR_CUDA_CHECK(cudaMemcpyAsync(host, reinterpret_cast<const void*>(device),
+                                   bytes, cudaMemcpyDeviceToHost, cuda_stream));
+  };
+
+  const auto input = reinterpret_cast<CUdeviceptr>(position);
+  const auto stream = reinterpret_cast<CUstream>(cuda_stream);
+  evaluate_positions(input, 1, stream);
+  classify_states(input, 1, state_feasible_.ptr(), stream);
+  read(&feasible, state_feasible_.ptr(), sizeof(feasible));
+  read(&result.world_collision_cost, world_collision_cost_.ptr(), sizeof(float));
+  read(&result.self_collision_cost, self_collision_cost_.ptr(), sizeof(float));
+  read(positions.data(), input, dof_bytes);
+  read(position_lower.data(), position_lower_.ptr(), dof_bytes);
+  read(position_upper.data(), position_upper_.ptr(), dof_bytes);
+  if (effort_active) {
+    read(effort.data(), joint_effort_.ptr(), dof_bytes);
+    read(effort_bounds.data(), rollout_->effort_bounds(), 2 * dof_bytes);
+  }
+  CRR_CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+
+  result.feasible = feasible != 0;
+  const auto record_violation = [&](RrtJointViolationKind kind, int index,
+                                     float value, float lower, float upper) {
+    if (!std::isfinite(value) || value < lower || value > upper) {
+      result.joint_violations.push_back({kind, index, value, lower, upper});
+    }
+  };
+  for (int i = 0; i < dof; ++i) {
+    record_violation(RrtJointViolationKind::POSITION, i, positions[i],
+                     position_lower[i], position_upper[i]);
+    if (effort_active) {
+      record_violation(RrtJointViolationKind::EFFORT, i, effort[i],
+                       effort_bounds[i], effort_bounds[dof + i]);
+    }
+  }
+  return result;
+}
+
 void RrtRuntime::plan(const RrtRequest& request) const {
   diagnostics_ = {};
   CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));

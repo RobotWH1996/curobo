@@ -2273,6 +2273,12 @@ const int32_t *TrajectoryOptimizerRuntime::validate(
 
 void TrajectoryOptimizerRuntime::validate_configurations(
     const float *positions, int count, uint8_t *violations, cudaStream_t stream) const {
+  validate_configurations(positions, count, violations, stream, /*check_environment=*/true);
+}
+
+void TrajectoryOptimizerRuntime::validate_configurations(
+    const float *positions, int count, uint8_t *violations, cudaStream_t stream,
+    bool check_environment) const {
   if (!positions || !violations || count <= 0 || count > manifest_.interpolation_buffer_size)
     throw std::invalid_argument("invalid configuration validation buffers or count");
   CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
@@ -2283,7 +2289,8 @@ void TrajectoryOptimizerRuntime::validate_configurations(
     CRR_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void *>(validation_velocity_.ptr()), 0, bytes, stream));
     CRR_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void *>(validation_acceleration_.ptr()), 0, bytes, stream));
   }
-  validate_states(reinterpret_cast<CUstream>(stream), count, false, false, violations);
+  validate_states(reinterpret_cast<CUstream>(stream), count, false, false, violations,
+                  check_environment);
 }
 
 void TrajectoryOptimizerRuntime::validate_interpolated(
@@ -2381,7 +2388,8 @@ void TrajectoryOptimizerRuntime::validate_interpolated_for_horizon(
 
 void TrajectoryOptimizerRuntime::validate_states(CUstream stream, int validation_horizon, bool timeopt,
                                                  bool check_tool_path,
-                                                 uint8_t *configuration_violations) const {
+                                                 uint8_t *configuration_violations,
+                                                 bool check_environment) const {
   const bool check_effort = config_.check_effort_limits || timeopt;
   const int seeds = configuration_violations ? 1 : config_.num_seeds;
   auto* streams = rollout_streams(stream);
@@ -2422,10 +2430,16 @@ void TrajectoryOptimizerRuntime::validate_states(CUstream stream, int validation
   record(RolloutEvent::KINEMATICS_READY, kinematics);
   wait(world, RolloutEvent::KINEMATICS_READY);
   wait(self, RolloutEvent::KINEMATICS_READY);
-  launch_discrete_world_collision_to(
-      seeds, validation_horizon, validation_robot_spheres_.ptr(),
-      validation_world_collision_cost_.ptr(), validation_world_collision_gradient_.ptr(), true,
-      driver(RolloutStream::WORLD));
+  if (check_environment) {
+    launch_discrete_world_collision_to(
+        seeds, validation_horizon, validation_robot_spheres_.ptr(),
+        validation_world_collision_cost_.ptr(), validation_world_collision_gradient_.ptr(), true,
+        driver(RolloutStream::WORLD));
+  } else {
+    CRR_CUDA_CHECK(cudaMemsetAsync(
+        reinterpret_cast<void *>(validation_world_collision_cost_.ptr()), 0,
+        static_cast<size_t>(seeds) * validation_horizon * sizeof(float), world));
+  }
   record(RolloutEvent::WORLD_DONE, world);
   launch_self_collision_to(seeds, validation_horizon, validation_robot_spheres_.ptr(),
                            validation_self_collision_cost_.ptr(),
@@ -2461,7 +2475,7 @@ void TrajectoryOptimizerRuntime::validate_states(CUstream stream, int validation
       data(validation_world_collision_cost_), data(validation_self_collision_cost_),
       data(position_bounds_), data(velocity_bounds_), data(acceleration_bounds_),
       data(jerk_bounds_), effort_bounds, config_.constraint_tolerance, config_.num_seeds,
-      validation_horizon, manifest_.num_dof,
+      validation_horizon, manifest_.num_dof, timeopt,
       reinterpret_cast<int32_t *>(validation_violation_.ptr()), primary));
   if (!check_tool_path) return;
   const auto *counts = reinterpret_cast<const int32_t *>(timeopt ? timeopt_counts_.ptr()
@@ -3088,7 +3102,8 @@ void TrajectoryOptimizerRuntime::finish_optimization(
         CRR_CUDA_CHECK(launch_timeopt_rank(result.success, violation, counts,
             seed_valid, pose_valid, result.duration, batch,
             reinterpret_cast<uint8_t*>(retained_success_.ptr()),
-            reinterpret_cast<float*>(retained_rank_score_.ptr()), cuda_stream));
+            reinterpret_cast<float*>(retained_rank_score_.ptr()),
+            reinterpret_cast<TimeOptOverflowSample*>(timeopt_overflow_.ptr()), cuda_stream));
         auto active = request;
         active.stream = cuda_stream;
         finalize(active, active_stream);
@@ -3144,6 +3159,18 @@ TimeOptCapacityDiagnostics TrajectoryOptimizerRuntime::last_timeopt_capacity_dia
     diag.max_duration_sec = std::max(diag.max_duration_sec, sample.duration_sec);
   }
   return diag;
+}
+
+std::vector<TimeOptCandidateDiagnostics> TrajectoryOptimizerRuntime::last_timeopt_candidate_diagnostics() const {
+  if (!timeopt_) return {};
+  CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
+  std::vector<TimeOptOverflowSample> samples(config_.num_seeds);
+  CRR_CUDA_CHECK(cudaMemcpy(samples.data(), reinterpret_cast<const void*>(timeopt_overflow_.ptr()),
+                            samples.size() * sizeof(TimeOptOverflowSample), cudaMemcpyDeviceToHost));
+  std::vector<TimeOptCandidateDiagnostics> diagnostics;
+  diagnostics.reserve(samples.size());
+  for (const auto &sample : samples) diagnostics.push_back(sample.candidate);
+  return diagnostics;
 }
 
 void TrajectoryOptimizerRuntime::optimize(

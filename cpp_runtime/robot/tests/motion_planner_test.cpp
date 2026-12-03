@@ -892,6 +892,59 @@ int main(int argc, char** argv) {
                    goal.at(static_cast<size_t>(joint)), 1.0E-5F,
                    "motion trajectory goal");
     }
+
+    curobo::robot::Cuboid contact_box;
+    contact_box.name = "contact_validation_box";
+    contact_box.dimensions = {4.0F, 4.0F, 4.0F};
+    scene.add_cuboid(contact_box);
+    std::array<float, 14> configurations{};
+    std::copy(start.begin(), start.end(), configurations.begin());
+    std::copy(start.begin(), start.end(), configurations.begin() + start.size());
+    configurations[start.size()] = 100.0F;
+    DeviceValue<float> configurations_device(configurations.size());
+    configurations_device.upload(configurations.data());
+    std::array<uint8_t, 2> flags{};
+    DeviceValue<uint8_t> violations(flags.size());
+
+    graph_planner.validate_configurations(configurations_device.get(), flags.size(), violations.get());
+    violations.download(flags.data());
+    if (flags != std::array<uint8_t, 2>{1, 1}) {
+      throw std::runtime_error("default validation did not reject the colliding configuration");
+    }
+    graph_planner.validate_configurations_self_only(
+        configurations_device.get(), flags.size(), violations.get());
+    violations.download(flags.data());
+    if (flags != std::array<uint8_t, 2>{0, 1}) {
+      throw std::runtime_error("self-only validation did not isolate world collision from joint limits");
+    }
+    graph_planner.validate_configurations(configurations_device.get(), flags.size(), violations.get());
+    violations.download(flags.data());
+    if (flags != std::array<uint8_t, 2>{1, 1}) {
+      throw std::runtime_error("self-only validation changed subsequent default validation");
+    }
+
+    graph_planner.classify_configurations(configurations_device.get(), flags.size(),
+                                           violations.get());
+    violations.download(flags.data());
+    const auto world_diagnostic = graph_planner.diagnose_rrt_state(configurations_device.get());
+    if (world_diagnostic.feasible || flags[0] != 0 ||
+        !(world_diagnostic.world_collision_cost > 0.0F) ||
+        world_diagnostic.self_collision_cost != 0.0F ||
+        !world_diagnostic.joint_violations.empty()) {
+      throw std::runtime_error("RRT diagnosis did not isolate the world collision");
+    }
+    const auto limit_diagnostic =
+        graph_planner.diagnose_rrt_state(configurations_device.get() + start.size());
+    if (limit_diagnostic.feasible || flags[1] != 0 ||
+        std::none_of(limit_diagnostic.joint_violations.begin(),
+                     limit_diagnostic.joint_violations.end(),
+                     [](const auto& violation) {
+                       return violation.kind == curobo::robot::RrtJointViolationKind::POSITION &&
+                              violation.joint_index == 0 && violation.value == 100.0F &&
+                              violation.value > violation.upper;
+                     })) {
+      throw std::runtime_error("RRT diagnosis did not report the violated joint limit");
+    }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

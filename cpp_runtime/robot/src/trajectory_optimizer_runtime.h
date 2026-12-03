@@ -47,11 +47,14 @@ class TrajectoryOptimizerRuntime final {
   TrajectoryOptimizationCandidates candidates() const;
   TimeOptTrajectory timeopt_trajectory() const;
   TimeOptCapacityDiagnostics last_timeopt_capacity_diagnostics() const;
+  std::vector<TimeOptCandidateDiagnostics> last_timeopt_candidate_diagnostics() const;
   void set_execution_speed_scale(float scale);
   const int32_t *validate(const TrajectoryValidationRequest &request,
                           bool timeopt = false) const;
   void validate_configurations(const float *positions, int count, uint8_t *violations,
                                cudaStream_t stream = nullptr) const;
+  void validate_configurations(const float *positions, int count, uint8_t *violations,
+                               cudaStream_t stream, bool check_environment) const;
 
  private:
   friend class MotionPlannerRuntime;
@@ -145,7 +148,8 @@ class TrajectoryOptimizerRuntime final {
   void validate_interpolated(CUdeviceptr knots, CUstream stream) const;
   void validate_interpolated_for_horizon(CUdeviceptr knots, CUstream stream, int horizon) const;
   void validate_states(CUstream stream, int horizon, bool timeopt, bool check_tool_path,
-                       uint8_t *configuration_violations = nullptr) const;
+                       uint8_t *configuration_violations = nullptr,
+                       bool check_environment = true) const;
   void accumulate(bool first_pass,
                   const TrajectoryOptimizationRequest& request,
                   CUstream stream) const;

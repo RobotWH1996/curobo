@@ -44,6 +44,7 @@ class RrtRuntime final {
   void plan(const RrtRequest& request) const;
   void classify_configurations(const float* positions, int count, uint8_t* feasible,
                                cudaStream_t stream) const;
+  RrtStateDiagnostics diagnose_state(const float* position, cudaStream_t stream) const;
   RrtDiagnostics last_diagnostics() const { return diagnostics_; }
 
  private:

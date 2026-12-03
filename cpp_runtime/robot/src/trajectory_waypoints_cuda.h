@@ -52,7 +52,8 @@ cudaError_t launch_validate_interpolated_states(
     const float *effort, const float *world_cost, const float *self_cost,
     const float *position_bounds, const float *velocity_bounds, const float *acceleration_bounds,
     const float *jerk_bounds, const float *effort_bounds,
-    float tolerance, int seeds, int horizon, int dof, int32_t *violation, cudaStream_t stream);
+    float tolerance, int seeds, int horizon, int dof, bool detailed,
+    int32_t *violation, cudaStream_t stream);
 
 cudaError_t launch_moving_reference_margin(float *dt, const float *velocity,
                                            const float *acceleration, int seeds, int dof,

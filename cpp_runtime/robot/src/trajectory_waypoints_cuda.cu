@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "trajectory_waypoints_cuda.h"
+#include "curobo_robot_runtime/trajectory_optimization.h"
 
 #include <cuda_runtime.h>
 
@@ -40,22 +41,34 @@ __global__ void validate_interpolated_states(
     const float *effort, const float *world_cost, const float *self_cost,
     const float *position_bounds, const float *velocity_bounds, const float *acceleration_bounds,
     const float *jerk_bounds, const float *effort_bounds,
-    float tolerance, int seeds, int horizon, int dof, int32_t *violation) {
+    float tolerance, int seeds, int horizon, int dof, bool detailed, int32_t *violation) {
   const int state = blockIdx.x * blockDim.x + threadIdx.x;
   const int total_states = seeds * horizon;
   if (state >= total_states) return;
   const int seed = state / horizon;
   const float collision = world_cost[state] + self_cost[state];
-  bool invalid = !isfinite(collision) || collision > tolerance;
-  for (int joint = 0; joint < dof && !invalid; ++joint) {
-    const int i = state * dof + joint;
-    invalid = outside(position[i], position_bounds, joint, dof, tolerance) ||
-              outside(velocity[i], velocity_bounds, joint, dof, tolerance) ||
-              outside(acceleration[i], acceleration_bounds, joint, dof, tolerance) ||
-              outside(jerk[i], jerk_bounds, joint, dof, tolerance) ||
-              (effort_bounds && outside(effort[i], effort_bounds, joint, dof, tolerance));
+  int32_t reason = 0;
+  if (!isfinite(collision)) {
+    reason = TIMEOPT_DENSE_NONFINITE;
+  } else if (collision > tolerance) {
+    if (world_cost[state] > 0.0F) reason |= TIMEOPT_DENSE_WORLD;
+    if (self_cost[state] > 0.0F) reason |= TIMEOPT_DENSE_SELF;
+    if (reason == 0) reason = TIMEOPT_DENSE_COLLISION_LIMIT;
   }
-  if (invalid) atomicMax(&violation[seed], 1);
+  for (int joint = 0; joint < dof && reason == 0; ++joint) {
+    const int i = state * dof + joint;
+    if (outside(position[i], position_bounds, joint, dof, tolerance))
+      reason = isfinite(position[i]) ? TIMEOPT_DENSE_POSITION : TIMEOPT_DENSE_NONFINITE;
+    else if (outside(velocity[i], velocity_bounds, joint, dof, tolerance))
+      reason = isfinite(velocity[i]) ? TIMEOPT_DENSE_VELOCITY : TIMEOPT_DENSE_NONFINITE;
+    else if (outside(acceleration[i], acceleration_bounds, joint, dof, tolerance))
+      reason = isfinite(acceleration[i]) ? TIMEOPT_DENSE_ACCELERATION : TIMEOPT_DENSE_NONFINITE;
+    else if (outside(jerk[i], jerk_bounds, joint, dof, tolerance))
+      reason = isfinite(jerk[i]) ? TIMEOPT_DENSE_JERK : TIMEOPT_DENSE_NONFINITE;
+    else if (effort_bounds && outside(effort[i], effort_bounds, joint, dof, tolerance))
+      reason = isfinite(effort[i]) ? TIMEOPT_DENSE_EFFORT : TIMEOPT_DENSE_NONFINITE;
+  }
+  if (reason != 0) atomicOr(&violation[seed], detailed ? reason : 1);
 }
 
 __global__ void moving_reference_margin(float *dt, const float *velocity, const float *acceleration,
@@ -197,13 +210,13 @@ __global__ void validate_tool_path(const float *positions, const float *quaterni
     return;
   const int sample = (idx / tools) % samples, seed = idx / (samples * tools), tool = idx % tools;
   if (counts[seed] < 1 || counts[seed] > samples) {
-    atomicMax(violation + seed, 1);
+    atomicOr(violation + seed, static_cast<int32_t>(TIMEOPT_DENSE_TOOL_PATH));
     return;
   }
   if (sample >= counts[seed]) return;
   const float s = progress[seed * samples + sample];
   if (!isfinite(s) || s < 0.0F || s > 1.0F) {
-    atomicMax(violation + seed, 1);
+    atomicOr(violation + seed, static_cast<int32_t>(TIMEOPT_DENSE_TOOL_PATH));
     return;
   }
   // Line constraints use one terminal pose, independent of spline horizon.
@@ -255,7 +268,7 @@ __global__ void validate_tool_path(const float *positions, const float *quaterni
                  dot);
   if (!isfinite(p) || !isfinite(r) || p > settings[terminal ? 4 : 2] ||
       (settings[1] != 0.0F && r > settings[terminal ? 5 : 3]))
-    atomicMax(violation + seed, 1);
+    atomicOr(violation + seed, static_cast<int32_t>(TIMEOPT_DENSE_TOOL_PATH));
 }
 }  // namespace
 
@@ -311,13 +324,14 @@ cudaError_t launch_validate_interpolated_states(
     const float *effort, const float *world_cost, const float *self_cost,
     const float *position_bounds, const float *velocity_bounds, const float *acceleration_bounds,
     const float *jerk_bounds, const float *effort_bounds,
-    float tolerance, int seeds, int horizon, int dof, int32_t *violation, cudaStream_t stream) {
+    float tolerance, int seeds, int horizon, int dof, bool detailed,
+    int32_t *violation, cudaStream_t stream) {
   const int total_states = seeds * horizon;
   validate_interpolated_states<<<(total_states + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
                                  stream>>>(
       position, velocity, acceleration, jerk, effort, world_cost, self_cost, position_bounds,
       velocity_bounds, acceleration_bounds, jerk_bounds, effort_bounds, tolerance, seeds, horizon,
-      dof, violation);
+      dof, detailed, violation);
   return cudaGetLastError();
 }
 

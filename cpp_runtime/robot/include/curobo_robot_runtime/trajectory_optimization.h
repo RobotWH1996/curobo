@@ -106,6 +106,28 @@ struct TimeOptCapacityDiagnostics {
   float max_duration_sec{0.0F};
 };
 
+enum TimeOptDenseReason : uint32_t {
+  TIMEOPT_DENSE_TOOL_PATH = 1U,
+  TIMEOPT_DENSE_WORLD = 1U << 1,
+  TIMEOPT_DENSE_SELF = 1U << 2,
+  TIMEOPT_DENSE_POSITION = 1U << 3,
+  TIMEOPT_DENSE_VELOCITY = 1U << 4,
+  TIMEOPT_DENSE_ACCELERATION = 1U << 5,
+  TIMEOPT_DENSE_JERK = 1U << 6,
+  TIMEOPT_DENSE_EFFORT = 1U << 7,
+  TIMEOPT_DENSE_NONFINITE = 1U << 8,
+  TIMEOPT_DENSE_COLLISION_LIMIT = 1U << 9,
+};
+
+struct TimeOptCandidateDiagnostics {
+  int32_t samples{0};
+  float duration_sec{0.0F};
+  uint32_t dense_reasons{0};
+  bool active{false};
+  bool pose_valid{false};
+  bool timeopt_valid{false};
+};
+
 /** Borrowed per-seed solutions, valid until the next optimization call.
  * Knots are [B,K,D], states [B,T,D], and dt/success [B]. dt is the state
  * timestep; multiply by (T-1)/(K+4) to recover the knot interval.

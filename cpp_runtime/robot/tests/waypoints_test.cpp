@@ -83,8 +83,8 @@ void test_reference_and_validation(curobo::robot::SplineLayout layout, int count
   measured_q.upload({1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0});
   check(launch_tool_path_settings(settings.get(), ToolPathMode::WAYPOINTS, true, .05F, .26F, .005F,
                                   .05F, 0, 0, 1, true, nullptr));
-  auto validate = [&]() {
-    check(cudaMemset(violation.get(), 0, sizeof(int32_t)));
+  auto validate = [&](int32_t initial = 0) {
+    violation.upload({initial});
     check(launch_validate_tool_path(measured_p.get(), measured_q.get(), rp.get(), rq.get(),
                                     progress.get(), counts.get(), settings.get(), 1, 5, 1, layout,
                                     violation.get(), nullptr));
@@ -97,8 +97,15 @@ void test_reference_and_validation(curobo::robot::SplineLayout layout, int count
   counts.upload({6});
   require(validate() != 0, "dense validation must reject truncated output capacity");
   counts.upload({4});
+  constexpr int32_t world_collision = curobo::robot::TIMEOPT_DENSE_WORLD;
+  constexpr int32_t path_violation = curobo::robot::TIMEOPT_DENSE_TOOL_PATH;
+  progress.upload({0, -.01F, .5F, 1, 0});
+  require(validate(world_collision) == (world_collision | path_violation),
+          "invalid progress must preserve collision and path diagnostics");
+  progress.upload({0, .25F, .5F, 1, 0});
   measured_p.upload({0, 0, 0, .25F, .06F, 0, .5F, 0, 0, 1, 0, 0, 100, 100, 100});
-  require(validate() != 0, "dense between-anchor deviation must fail");
+  require(validate(world_collision) == (world_collision | path_violation),
+          "dense between-anchor deviation must preserve collision and path diagnostics");
   measured_p.upload({0, 0, 0, .25F, 0, 0, .5F, 0, 0, 1.01F, 0, 0, 100, 100, 100});
   require(validate() != 0, "final tolerance must be separate from running tolerance");
   measured_p.upload({0, 0, 0, .25F, 0, 0, .5F, 0, 0, 1, 0, 0, 100, 100, 100});

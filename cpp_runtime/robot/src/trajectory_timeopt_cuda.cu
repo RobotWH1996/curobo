@@ -96,13 +96,16 @@ __global__ void prepare_times(const float* duration, int batch, int capacity,
 __global__ void rank_timeopt(
     const uint8_t* timeopt_success, const int32_t* violation, const int32_t* counts,
     const uint8_t* seed_valid, const uint8_t* pose_valid, const float* duration,
-    int batch, uint8_t* success, float* rank) {
+    int batch, uint8_t* success, float* rank, TimeOptOverflowSample* report) {
   const int seed = blockIdx.x * blockDim.x + threadIdx.x;
   if (seed >= batch) return;
   const bool valid = timeopt_success[seed] && violation[seed] == 0 && counts[seed] > 0 &&
                      seed_valid[seed] && pose_valid[seed] && isfinite(duration[seed]);
   success[seed] = valid;
   rank[seed] = valid ? duration[seed] : CUDART_INF_F;
+  report[seed].candidate = {counts[seed], duration[seed], static_cast<uint32_t>(violation[seed]),
+                            seed_valid[seed] != 0U, pose_valid[seed] != 0U,
+                            timeopt_success[seed] != 0U};
 }
 
 __global__ void gather_timeopt(
@@ -186,9 +189,10 @@ cudaError_t launch_timeopt_times(const float* duration, int batch, int capacity,
 cudaError_t launch_timeopt_rank(
     const uint8_t* timeopt_success, const int32_t* violation,
     const int32_t* counts, const uint8_t* seed_valid, const uint8_t* pose_valid,
-    const float* duration, int batch, uint8_t* success, float* rank, cudaStream_t stream) {
+    const float* duration, int batch, uint8_t* success, float* rank,
+    TimeOptOverflowSample* report, cudaStream_t stream) {
   rank_timeopt<<<(batch + 255) / 256, 256, 0, stream>>>(
-      timeopt_success, violation, counts, seed_valid, pose_valid, duration, batch, success, rank);
+      timeopt_success, violation, counts, seed_valid, pose_valid, duration, batch, success, rank, report);
   return cudaGetLastError();
 }
 

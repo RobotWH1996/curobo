@@ -19,6 +19,9 @@ TimeOptTrajectory MotionPlanner::timeopt_trajectory() const {
 TimeOptCapacityDiagnostics MotionPlanner::last_timeopt_capacity_diagnostics() const {
   return runtime_->last_timeopt_capacity_diagnostics();
 }
+std::vector<TimeOptCandidateDiagnostics> MotionPlanner::last_timeopt_candidate_diagnostics() const {
+  return runtime_->last_timeopt_candidate_diagnostics();
+}
 void MotionPlanner::set_execution_speed_scale(float scale) {
   runtime_->set_execution_speed_scale(scale);
 }
@@ -32,9 +35,19 @@ void MotionPlanner::validate_configurations(const float *positions, int count,
   runtime_->validate_configurations(positions, count, violations, stream);
 }
 
+void MotionPlanner::validate_configurations_self_only(
+    const float *positions, int count, uint8_t *violations, cudaStream_t stream) const {
+  runtime_->validate_configurations_self_only(positions, count, violations, stream);
+}
+
 void MotionPlanner::classify_configurations(const float *positions, int count,
                                             uint8_t *feasible, cudaStream_t stream) const {
   runtime_->classify_configurations(positions, count, feasible, stream);
+}
+
+RrtStateDiagnostics MotionPlanner::diagnose_rrt_state(
+    const float* position, cudaStream_t stream) const {
+  return runtime_->diagnose_rrt_state(position, stream);
 }
 
 MotionPlanner::MotionPlanner(const std::string& artifact_directory,

@@ -89,6 +89,10 @@ TimeOptCapacityDiagnostics MotionPlannerRuntime::last_timeopt_capacity_diagnosti
   }
   return trajectory_optimizer_->last_timeopt_capacity_diagnostics();
 }
+std::vector<TimeOptCandidateDiagnostics> MotionPlannerRuntime::last_timeopt_candidate_diagnostics() const {
+  return ran_trajopt_ ? trajectory_optimizer_->last_timeopt_candidate_diagnostics()
+                     : std::vector<TimeOptCandidateDiagnostics>{};
+}
 void MotionPlannerRuntime::set_execution_speed_scale(float scale) {
   trajectory_optimizer_->set_execution_speed_scale(scale);
   config_.trajectory_optimization.execution_speed_scale = scale;
@@ -103,10 +107,22 @@ void MotionPlannerRuntime::validate_configurations(const float *positions, int c
   trajectory_optimizer_->validate_configurations(positions, count, violations, stream);
 }
 
+void MotionPlannerRuntime::validate_configurations_self_only(
+    const float *positions, int count, uint8_t *violations, cudaStream_t stream) const {
+  trajectory_optimizer_->validate_configurations(positions, count, violations, stream,
+                                                  /*check_environment=*/false);
+}
+
 void MotionPlannerRuntime::classify_configurations(const float *positions, int count,
                                                    uint8_t *feasible, cudaStream_t stream) const {
   rrt_->classify_configurations(positions, count, feasible, stream);
 }
+
+RrtStateDiagnostics MotionPlannerRuntime::diagnose_rrt_state(
+    const float* position, cudaStream_t stream) const {
+  return rrt_->diagnose_state(position, stream);
+}
+
 namespace {
 
 size_t checked_product(size_t left, size_t right, const char* description) {

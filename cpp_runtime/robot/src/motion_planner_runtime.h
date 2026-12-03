@@ -55,12 +55,17 @@ class MotionPlannerRuntime final {
   TrajectoryOptimizationCandidates candidates() const;
   TimeOptTrajectory timeopt_trajectory() const;
   TimeOptCapacityDiagnostics last_timeopt_capacity_diagnostics() const;
+  std::vector<TimeOptCandidateDiagnostics> last_timeopt_candidate_diagnostics() const;
   void set_execution_speed_scale(float scale);
   const int32_t *validate(const TrajectoryValidationRequest &request) const;
   void validate_configurations(const float *positions, int count, uint8_t *violations,
                                cudaStream_t stream = nullptr) const;
+  void validate_configurations_self_only(const float *positions, int count, uint8_t *violations,
+                                         cudaStream_t stream) const;
   void classify_configurations(const float *positions, int count, uint8_t *feasible,
                                cudaStream_t stream) const;
+  RrtStateDiagnostics diagnose_rrt_state(const float* position,
+                                        cudaStream_t stream) const;
   std::unique_ptr<InverseKinematics> create_inverse_kinematics(
       const InverseKinematicsConfig& config) const;
   GraspPlanningStatus plan_grasp(const GraspPlanningRequest& request) const;

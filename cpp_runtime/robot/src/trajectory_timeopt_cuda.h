@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "curobo_robot_runtime/trajectory_timeopt.h"
+#include "curobo_robot_runtime/trajectory_optimization.h"
 
 namespace curobo::robot::detail {
 
@@ -54,6 +55,7 @@ cudaError_t launch_timeopt_spatial_output(
 struct TimeOptOverflowSample {
   int32_t required_samples;
   float duration_sec;
+  TimeOptCandidateDiagnostics candidate;
 };
 
 cudaError_t launch_timeopt_times(const float* duration, int batch, int capacity,
@@ -65,7 +67,7 @@ cudaError_t launch_timeopt_rank(
     const uint8_t* timeopt_success, const int32_t* violation,
     const int32_t* counts, const uint8_t* seed_valid, const uint8_t* pose_valid,
     const float* duration, int batch, uint8_t* success, float* rank,
-    cudaStream_t stream);
+    TimeOptOverflowSample* report, cudaStream_t stream);
 cudaError_t launch_timeopt_output(
     TrajectoryTimeOptSamples samples, const float* timing_controls,
     const float* dt, const float* duration,
