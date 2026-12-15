@@ -396,6 +396,11 @@ class MotionPlanner final {
   void plan_optimized(const MotionPlanningRequest& request,
                       bool reset_rrt_samples = true) const;
 
+  /** Fit device paths [num_seeds, trajectory_steps, num_dof] as TrajOpt seeds.
+   * The caller supplies matching starts and goals. No random RRT fallback. */
+  void plan_seeded(const MotionPlanningRequest& request, const float* paths,
+                   size_t element_count) const;
+
   /** Run single-pose IK followed by fitted TrajOpt and optional RRT fallback. */
   void plan_pose(const PoseMotionPlanningRequest& request) const;
   /** Follow Cartesian waypoints using terminal IK and the fixed spline optimizer. */

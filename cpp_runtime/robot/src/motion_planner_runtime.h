@@ -48,7 +48,7 @@ class MotionPlannerRuntime final {
   void update_link_inertial(const LinkInertialUpdate& update);
   void update_links_inertial(const LinkInertialUpdates& updates) const;
   void plan(const MotionPlanningRequest& request, bool reset_rrt_samples,
-            bool allow_retained_rrt_seed = true) const;
+            bool allow_retained_rrt_seed = true, const float* paths = nullptr) const;
   void plan_pose(const PoseMotionPlanningRequest &request,
                  const WaypointMotionPlanningRequest *waypoints = nullptr) const;
   void plan_pose_waypoints(const WaypointMotionPlanningRequest &request) const;
@@ -88,11 +88,11 @@ class MotionPlannerRuntime final {
   void fit_rrt_path(const MotionPlanningRequest& request,
                     CUstream stream) const;
   void fit_seed_knots(const MotionPlanningRequest& request,
-                      bool use_linear_path, CUstream stream) const;
+                      bool use_linear_path, CUstream stream, const float* paths = nullptr) const;
   bool plan_impl(const MotionPlanningRequest& request,
                  bool activate_repaired_seeds,
                  TrajoptGraphCache* graph_cache,
-                 bool allow_retained_rrt_seed = true) const;
+                 bool allow_retained_rrt_seed = true, const float* paths = nullptr) const;
   void plan_pose_impl(const PoseMotionPlanningRequest &request, TrajoptGraphCache *graph_cache,
                       const WaypointMotionPlanningRequest *waypoints = nullptr) const;
   void set_rrt_outputs(const MotionPlanningRequest& request, bool used_rrt,

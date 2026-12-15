@@ -4,6 +4,7 @@
 
 #include "motion_planner_runtime.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace curobo::robot {
@@ -146,6 +147,19 @@ void MotionPlanner::plan(const MotionPlanningRequest& request) const {
 void MotionPlanner::plan_with_next_rrt_samples(
     const MotionPlanningRequest& request) const {
   runtime_->plan(request, /*reset_rrt_samples=*/false);
+}
+
+void MotionPlanner::plan_seeded(const MotionPlanningRequest& request, const float* paths,
+                                size_t element_count) const {
+  const auto shape = info();
+  const size_t expected = static_cast<size_t>(config().trajectory_optimization.num_seeds) *
+                          shape.trajectory_steps * shape.num_dof;
+  if (!paths || element_count != expected)
+    throw std::invalid_argument("invalid dense trajectory seed shape");
+  auto seeded = request;
+  seeded.allow_rrt = false;
+  seeded.attempt_direct_trajectory_optimization = true;
+  runtime_->plan(seeded, false, false, paths);
 }
 
 void MotionPlanner::plan_optimized(const MotionPlanningRequest& request,

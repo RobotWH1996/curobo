@@ -885,7 +885,7 @@ void MotionPlannerRuntime::fit_rrt_path(
 
 void MotionPlannerRuntime::fit_seed_knots(
     const MotionPlanningRequest& request, bool use_linear_path,
-    CUstream stream) const {
+    CUstream stream, const float* paths) const {
   const int dof = manifest_.num_dof;
   const int steps = manifest_.trajectory_steps;
   const int seeds = config_.trajectory_optimization.num_seeds;
@@ -969,8 +969,7 @@ void MotionPlannerRuntime::fit_seed_knots(
       stream, fit_arguments);
 
   TrajectorySeedFitterRequest fitter_request;
-  fitter_request.target_position =
-      reinterpret_cast<const float*>(dense_path_.ptr());
+  fitter_request.target_position = paths ? paths : reinterpret_cast<const float*>(dense_path_.ptr());
   fitter_request.start_position =
       reinterpret_cast<const float*>(fitted_seed_starts_.ptr());
   fitter_request.start_velocity =
@@ -1162,7 +1161,7 @@ bool MotionPlannerRuntime::optimize_trajectory(
 
 void MotionPlannerRuntime::plan(const MotionPlanningRequest& request,
                                 bool reset_rrt_samples,
-                                bool allow_retained_rrt_seed) const {
+                                bool allow_retained_rrt_seed, const float* paths) const {
   if (request.outer_iterations <= 0 && request.outer_iterations != -1) {
     throw std::invalid_argument("outer_iterations must be positive or -1 to use max_iterations");
   }
@@ -1284,7 +1283,7 @@ void MotionPlannerRuntime::plan(const MotionPlanningRequest& request,
       reinterpret_cast<int32_t*>(staged_selected_seed_.ptr());
   stable_request.stream = stream;
   plan_impl(stable_request, false, &default_trajopt_graphs_,
-            allow_retained_rrt_seed);
+            allow_retained_rrt_seed, paths);
 
   const auto trajectory_values =
       static_cast<size_t>(manifest_.trajectory_steps) * dof;
@@ -1325,7 +1324,7 @@ bool MotionPlannerRuntime::plan_impl(
     const MotionPlanningRequest& request,
     bool activate_repaired_seeds,
     TrajoptGraphCache* graph_cache,
-    bool allow_retained_rrt_seed) const {
+    bool allow_retained_rrt_seed, const float* paths) const {
   CRR_CUDA_CHECK(
       cudaSetDevice(config_.trajectory_optimization.device_ordinal));
   if (request.start_position == nullptr || request.goal_position == nullptr ||
@@ -1403,7 +1402,7 @@ bool MotionPlannerRuntime::plan_impl(
     return optimize_trajectory(trajopt_request, graph);
   };
 
-  fit_seed_knots(active_request, true, stream);
+  fit_seed_knots(active_request, true, stream, paths);
   if (config_.attempt_direct_trajectory_optimization &&
       active_request.attempt_direct_trajectory_optimization) {
     if (optimize(&graph_cache->trajectory)) {
