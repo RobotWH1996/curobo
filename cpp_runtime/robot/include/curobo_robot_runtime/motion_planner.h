@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -395,6 +396,13 @@ class MotionPlanner final {
    */
   void plan_optimized(const MotionPlanningRequest& request,
                       bool reset_rrt_samples = true) const;
+
+  /** After a failed straight solve, lazily supply a host joint path per seed
+   * [seeds, trajectory_steps, dof]. An empty result declines the proposal.
+   * Stop before exhaustive local search when more endpoint batches remain. */
+  using SeedProposal = std::function<std::vector<float>()>;
+  void plan_with_seed_proposal(const MotionPlanningRequest& request,
+                               const SeedProposal& proposal, bool more_endpoints) const;
 
   /** Run single-pose IK followed by fitted TrajOpt and optional RRT fallback. */
   void plan_pose(const PoseMotionPlanningRequest& request) const;

@@ -216,6 +216,18 @@ IkKernelManifest extract_ik_kernel(const std::string& kernels,
   kernel.symbol = extract_string(object, "symbol");
   kernel.source = extract_string(object, "source");
   kernel.shared_memory = extract_int(object, "shared_memory");
+  if (name == "self_collision") {
+    if (kernel.source == "curobo_self_collision_link_aabb") {
+      kernel.num_collision_links = extract_int(object, "num_collision_links");
+      kernel.num_link_pairs = extract_int(object, "num_link_pairs");
+      if (kernel.num_collision_links <= 0 || kernel.num_link_pairs <= 0 ||
+          kernel.symbol.find("self_collision_link_aabb_distance_kernel") == std::string::npos)
+        throw std::runtime_error("Invalid link AABB kernel signature");
+    } else if (kernel.source != "curobo_self_collision_kernel" ||
+               kernel.symbol.find("self_collision_link_aabb_distance_kernel") != std::string::npos) {
+      throw std::runtime_error("Unknown self-collision kernel ABI");
+    }
+  }
   if (has_key(object, "block_dim")) {
     kernel.block_dim = extract_int(object, "block_dim");
   }
@@ -223,6 +235,16 @@ IkKernelManifest extract_ik_kernel(const std::string& kernels,
     kernel.max_obstacles = extract_int(object, "max_obstacles");
   }
   return kernel;
+}
+
+IkKernelManifest compact_sweep_manifest(const std::string& kernels, int reduction_block) {
+  auto sweep = extract_ik_kernel(kernels, "compact_mesh_sweep");
+  if (!sweep.cubin.empty() &&
+      (sweep.source != "curobo_python_warp_kernel" || sweep.block_dim != 128 ||
+       sweep.symbol.find("compact_mesh_sweep_") != 0 || sweep.shared_memory != 0 ||
+       reduction_block < 32 || reduction_block > 1024 || reduction_block % 32 != 0))
+    throw std::runtime_error("Invalid compact mesh sweep kernel");
+  return sweep;
 }
 
 KernelManifest extract_kinematics_kernel(const std::string& kernels,
@@ -523,6 +545,7 @@ IkManifest load_ik_manifest(const std::string& artifact_dir) {
   manifest.collision_cylinder = extract_ik_kernel(kernels, "collision_cylinder");
   manifest.collision_mesh = extract_ik_kernel(kernels, "collision_mesh");
   manifest.collision_voxel = extract_ik_kernel(kernels, "collision_voxel");
+  manifest.compact_mesh_sweep = compact_sweep_manifest(kernels, manifest.collision_mesh.block_dim);
   manifest.self_collision = extract_ik_kernel(kernels, "self_collision");
 
   if (manifest.num_links <= 0 || manifest.num_dof <= 0 ||
@@ -595,7 +618,6 @@ IkManifest load_ik_manifest(const std::string& artifact_dir) {
         "self_collision_pairs");
     if (manifest.self_collision.cubin.empty() ||
         manifest.self_collision.symbol.empty() ||
-        manifest.self_collision.source != "curobo_self_collision_kernel" ||
         manifest.self_collision.shared_memory < 0 ||
         manifest.self_collision.block_dim <= 0) {
       throw std::runtime_error("robot IK artifact has invalid self-collision metadata");
@@ -757,6 +779,7 @@ TrajectoryOptimizationManifest load_trajectory_optimization_manifest(
   manifest.collision_cylinder = extract_ik_kernel(kernels, "collision_cylinder");
   manifest.collision_mesh = extract_ik_kernel(kernels, "collision_mesh");
   manifest.collision_voxel = extract_ik_kernel(kernels, "collision_voxel");
+  manifest.compact_mesh_sweep = compact_sweep_manifest(kernels, manifest.collision_mesh.block_dim);
   manifest.metrics_collision_cuboid =
       extract_ik_kernel(kernels, "metrics_collision_cuboid");
   manifest.metrics_collision_capsule =
@@ -1297,7 +1320,6 @@ RrtManifest load_rrt_manifest(const std::string& artifact_dir) {
   if (manifest.num_self_collision_pairs > 0 &&
       (manifest.self_collision.cubin.empty() ||
        manifest.self_collision.symbol.empty() ||
-       manifest.self_collision.source != "curobo_self_collision_kernel" ||
        manifest.self_collision.block_dim <= 0)) {
     throw std::runtime_error("RRT artifact has invalid self-collision metadata");
   }
@@ -1568,6 +1590,89 @@ void KernelModule::launch(unsigned int grid_x, unsigned int block_x,
   }
   CRR_CU_CHECK(cuLaunchKernel(function_, grid_x, 1, 1, block_x, 1, 1, shared_memory,
                               stream, const_cast<void**>(arguments.data()), nullptr));
+}
+
+void SelfCollisionPairs::load(const IkKernelManifest& kernel, const std::vector<uint8_t>& map,
+                              const std::vector<uint8_t>& pairs, int links, int spheres) {
+  spheres_ = spheres;
+  pairs_ = static_cast<int>(pairs.size() / (2 * sizeof(int16_t)));
+  if (!kernel.num_link_pairs) {
+    locations_.upload(pairs);
+    return;
+  }
+  // Mirror SelfCollisionKinematicsCfg.configure_link_aabb. Compact in
+  // ascending link order and preserve the original order inside each pair.
+  if (spheres <= 0 || spheres > INT16_MAX || links <= 0 ||
+      map.size() != sizeof(int16_t) * spheres || pairs.size() != 2 * sizeof(int16_t) * pairs_)
+    throw std::invalid_argument("Invalid self-collision tensor layout");
+  std::vector<int16_t> ids(spheres), input(2 * pairs_);
+  std::memcpy(ids.data(), map.data(), map.size());
+  std::memcpy(input.data(), pairs.data(), pairs.size());
+  std::map<int, std::vector<int16_t>> buckets;
+  for (int i = 0; i < spheres; ++i) {
+    if (ids[i] < 0 || ids[i] >= links) throw std::invalid_argument("Invalid sphere link index");
+    buckets[ids[i]].push_back(static_cast<int16_t>(i));
+  }
+  std::vector<int16_t> indices, link_pairs, locations;
+  std::vector<int32_t> offsets{0}, pair_offsets{0};
+  for (const auto& entry : buckets) {
+    for (int i : entry.second) {
+      ids[i] = static_cast<int16_t>(links_);
+      indices.push_back(static_cast<int16_t>(i));
+    }
+    offsets.push_back(static_cast<int32_t>(indices.size()));
+    ++links_;
+  }
+  std::map<std::pair<int16_t, int16_t>, std::vector<int16_t>> groups;
+  for (int i = 0; i < pairs_; ++i) {
+    const auto a = input[2 * i], b = input[2 * i + 1];
+    if (a < 0 || b < 0 || a >= spheres || b >= spheres)
+      throw std::invalid_argument("Invalid self-collision sphere index");
+    auto& group = groups[std::minmax(ids[a], ids[b])];
+    group.push_back(a);
+    group.push_back(b);
+  }
+  groups_ = static_cast<int>(groups.size());
+  if (links_ != kernel.num_collision_links || groups_ != kernel.num_link_pairs ||
+      kernel.shared_memory != 16 * (spheres + 2 * links_) ||
+      kernel.block_dim < 32 || kernel.block_dim % 32 != 0)
+    throw std::invalid_argument("AABB kernel does not match the collision topology");
+  locations.reserve(input.size());
+  for (const auto& [key, values] : groups) {
+    link_pairs.push_back(key.first);
+    link_pairs.push_back(key.second);
+    locations.insert(locations.end(), values.begin(), values.end());
+    pair_offsets.push_back(static_cast<int32_t>(locations.size() / 2));
+  }
+  const auto upload = [](DeviceBuffer& out, const auto& data) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data.data());
+    out.upload(std::vector<uint8_t>(ptr, ptr + data.size() * sizeof(data[0])));
+  };
+  upload(locations_, locations);
+  upload(indices_, indices);
+  upload(offsets_, offsets);
+  upload(link_pairs_, link_pairs);
+  upload(pair_offsets_, pair_offsets);
+}
+
+void SelfCollisionPairs::launch(const KernelModule& module, const IkKernelManifest& kernel,
+                                CUdeviceptr distance, CUdeviceptr gradient, CUdeviceptr pair_distance,
+                                CUdeviceptr sparse, CUdeviceptr spheres, CUdeviceptr padding,
+                                CUdeviceptr weight, int batch, int horizon, CUstream stream) const {
+  auto pairs = locations_.ptr();
+  int n = spheres_, count = pairs_;
+  if (groups_ == 0) {
+    module.launch(batch * horizon, kernel.block_dim, kernel.shared_memory, stream,
+                  {&distance, &gradient, &pair_distance, &sparse, &spheres, &padding, &weight,
+                   &pairs, &batch, &horizon, &n, &count});
+    return;
+  }
+  auto indices = indices_.ptr(), offsets = offsets_.ptr();
+  auto list = link_pairs_.ptr(), spans = pair_offsets_.ptr();
+  int links = links_, groups = groups_;
+  module.launch(batch * horizon, kernel.block_dim, kernel.shared_memory, stream,
+                {&distance, &gradient, &sparse, &spheres, &padding, &weight, &pairs,
+                 &indices, &offsets, &list, &spans, &batch, &horizon, &n, &groups, &links});
 }
 
 RobotRuntimeImpl::RobotRuntimeImpl(std::string artifact_dir, int device_ordinal)

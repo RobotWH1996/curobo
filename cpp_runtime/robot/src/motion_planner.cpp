@@ -153,6 +153,11 @@ void MotionPlanner::plan_optimized(const MotionPlanningRequest& request,
   runtime_->plan(request, reset_rrt_samples, /*allow_retained_rrt_seed=*/false);
 }
 
+void MotionPlanner::plan_with_seed_proposal(const MotionPlanningRequest& request,
+                                            const SeedProposal& proposal, bool more_endpoints) const {
+  runtime_->plan(request, true, false, &proposal, more_endpoints);
+}
+
 void MotionPlanner::plan_pose(
     const PoseMotionPlanningRequest& request) const {
   runtime_->plan_pose(request);

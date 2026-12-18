@@ -14,6 +14,7 @@
 namespace curobo::robot::detail {
 
 class SceneRuntime;
+struct SceneDeviceView;
 struct RobotCollisionModel;
 class MotionPlannerRuntime;
 class RolloutStreams;
@@ -57,6 +58,10 @@ class TrajectoryOptimizerRuntime final {
                                cudaStream_t stream, bool check_environment) const;
 
  private:
+  friend class RrtRuntime;
+  void enqueue_configuration_validation(const float* positions, int count,
+                                        uint8_t* violations, cudaStream_t stream,
+                                        bool check_environment) const;
   friend class MotionPlannerRuntime;
   friend class MpcRuntime;
   // MPC uploads persistent criteria when changing phases; replay must not
@@ -74,7 +79,7 @@ class TrajectoryOptimizerRuntime final {
   void evaluate_candidate(CUdeviceptr knots, const TrajectoryOptimizationRequest& request,
                           CUstream stream) const;
   void run_optimization_pass(const TrajectoryOptimizationRequest &request, int iterations,
-                             bool refinement = false, bool continuation = false) const;
+                             bool refinement = false, bool continuation = false, bool final_pass = false) const;
   void accumulate_optimization_pass(
       bool first_pass, const TrajectoryOptimizationRequest& request) const;
   void prepare_finetune_pass(
@@ -121,6 +126,9 @@ class TrajectoryOptimizerRuntime final {
                    CUstream stream) const;
   void launch_world_collision(int trajectories, CUstream stream, bool use_metrics = false) const;
   void launch_metrics_world_collision(int trajectories, CUstream stream) const;
+  void launch_mesh_queries(CUdeviceptr input, CUdeviceptr weight, CUdeviceptr activation,
+                           CUdeviceptr costs, CUdeviceptr gradients, int states, int horizon,
+                           int block_dim, bool overwrite, CUstream stream) const;
   void launch_metrics_collisions(int trajectories, CUstream stream) const;
   void launch_discrete_world_collision_to(
       int trajectories, int horizon, CUdeviceptr robot_spheres,
@@ -144,7 +152,7 @@ class TrajectoryOptimizerRuntime final {
   void line_search(CUstream stream) const;
   void lbfgs_step(CUstream stream) const;
   void optimize_pass(const TrajectoryOptimizationRequest &request, CUstream stream, int iterations,
-                     bool continuation = false) const;
+                     bool continuation = false, bool final_pass = false) const;
   void validate_interpolated(CUdeviceptr knots, CUstream stream) const;
   void validate_interpolated_for_horizon(CUdeviceptr knots, CUstream stream, int horizon) const;
   void validate_states(CUstream stream, int horizon, bool timeopt, bool check_tool_path,
@@ -161,6 +169,8 @@ class TrajectoryOptimizerRuntime final {
   // MPC keeps bound weights unscaled; regularization is dt-normalized in both.
   bool retime_cspace_weights_{true};
   const SceneRuntime* scene_{nullptr};
+  mutable unsigned capture_types_{~0u};
+  SceneDeviceView collision_view(CUstream stream) const;
   curobo_robot_runtime::RobotRuntimeImpl robot_;
   curobo_robot_runtime::TrajectoryOptimizationManifest manifest_;
   std::shared_ptr<RobotCollisionModel> collision_;
@@ -210,7 +220,7 @@ class TrajectoryOptimizerRuntime final {
   curobo_robot_runtime::DeviceBuffer line_search_scale_;
   curobo_robot_runtime::DeviceBuffer optimization_step_max_;
   curobo_robot_runtime::DeviceBuffer self_collision_padding_;
-  curobo_robot_runtime::DeviceBuffer self_collision_pairs_;
+  curobo_robot_runtime::SelfCollisionPairs self_collision_pairs_;
   curobo_robot_runtime::DeviceBuffer collision_activation_distance_;
   curobo_robot_runtime::DeviceBuffer metrics_collision_activation_distance_;
   curobo_robot_runtime::DeviceBuffer trajectory_dt_;
@@ -288,6 +298,9 @@ class TrajectoryOptimizerRuntime final {
   mutable curobo_robot_runtime::DeviceBuffer link_quaternion_;
   mutable curobo_robot_runtime::DeviceBuffer global_cumulative_;
   mutable curobo_robot_runtime::DeviceBuffer robot_spheres_;
+  mutable curobo_robot_runtime::DeviceBuffer mesh_query_spheres_;
+  mutable curobo_robot_runtime::DeviceBuffer mesh_queue_;
+  curobo_robot_runtime::KernelModule compact_mesh_sweep_;
   mutable curobo_robot_runtime::DeviceBuffer zero_link_position_gradient_;
   mutable curobo_robot_runtime::DeviceBuffer zero_link_quaternion_gradient_;
   mutable curobo_robot_runtime::DeviceBuffer pose_position_metric_;

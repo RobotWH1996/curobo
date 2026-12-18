@@ -4,6 +4,8 @@
 
 #include "attachment_runtime.h"
 #include "cuda_check.h"
+#include "mesh_prune.h"
+#include "mesh_query.h"
 #include "curobo_robot_runtime/scene.h"
 #include "rollout_runtime.h"
 #include "rollout_streams.h"
@@ -21,6 +23,7 @@
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -496,6 +499,7 @@ void TrajectoryOptimizerRuntime::validate_config() const {
            config_.initial_dt_scale,
            config_.finetune_dt_scale,
            config_.collision_activation_distance,
+           config_.environment_clearance,
            config_.constraint_tolerance,
            config_.position_tolerance,
            config_.orientation_tolerance,
@@ -511,6 +515,7 @@ void TrajectoryOptimizerRuntime::validate_config() const {
       config_.finetune_dt_scale <= 0.0F ||
       config_.finetune_dt_scale > 1.0F ||
       config_.collision_activation_distance < 0.0F ||
+      config_.environment_clearance < 0.0F ||
       config_.constraint_tolerance < 0.0F ||
       config_.position_tolerance <= 0.0F ||
       config_.orientation_tolerance <= 0.0F) {
@@ -599,13 +604,15 @@ void TrajectoryOptimizerRuntime::load_constants() {
   if (manifest_.num_self_collision_pairs > 0) {
     load(manifest_.self_collision_padding, "self_collision_padding",
          &self_collision_padding_);
-    load(manifest_.self_collision_pairs, "self_collision_pairs",
-         &self_collision_pairs_);
+    self_collision_pairs_.load(manifest_.self_collision, link_sphere_map,
+        curobo_robot_runtime::load_tensor_data(artifact_directory_, manifest_.self_collision_pairs,
+                                               "self_collision_pairs"),
+        manifest_.num_links, manifest_.num_spheres);
   }
   collision_activation_distance_.upload(
       as_bytes(std::vector<float>{config_.collision_activation_distance}));
   metrics_collision_activation_distance_.upload(
-      as_bytes(std::vector<float>{0.0F}));
+      as_bytes(std::vector<float>{config_.environment_clearance}));
   interpolation_dt_.upload(
       as_bytes(std::vector<float>{manifest_.interpolation_dt}));
   const int candidates = manifest_.max_seeds * manifest_.num_line_search;
@@ -662,6 +669,7 @@ void TrajectoryOptimizerRuntime::load_kernels() {
               &collision_cylinder_kernel_);
   load_kernel(artifact_directory_, manifest_.collision_mesh,
               &collision_mesh_kernel_);
+  load_kernel(artifact_directory_, manifest_.compact_mesh_sweep, &compact_mesh_sweep_);
   load_kernel(artifact_directory_, manifest_.collision_voxel,
               &collision_voxel_kernel_);
   load_kernel(artifact_directory_, manifest_.metrics_collision_cuboid,
@@ -832,6 +840,15 @@ void TrajectoryOptimizerRuntime::allocate_workspace() {
   allocate_float(&link_quaternion_, state_tools * 4);
   allocate_float(&global_cumulative_, states * manifest_.num_links * 12);
   allocate_float(&robot_spheres_, state_spheres * 4);
+  if (scene_ && scene_->device_view().meshes.capacity) {
+    const size_t per_seed = std::max(state_spheres, validation_state_spheres) / max_seeds;
+    const size_t query_capacity = per_seed * config_.num_seeds;
+    if (query_capacity >= static_cast<size_t>(std::numeric_limits<int>::max()))
+      throw std::invalid_argument("Mesh query index exceeds int32 range");
+    allocate_float(&mesh_query_spheres_, query_capacity * 4);
+    if (!manifest_.compact_mesh_sweep.cubin.empty())
+      mesh_queue_.allocate((query_capacity + 1) * sizeof(int));
+  }
   allocate_float(&zero_link_position_gradient_, state_tools * 3);
   allocate_float(&zero_link_quaternion_gradient_, state_tools * 4);
   allocate_float(&pose_position_metric_,
@@ -1399,6 +1416,39 @@ void TrajectoryOptimizerRuntime::launch_pose(
                       stream, pose_arguments);
 }
 
+void TrajectoryOptimizerRuntime::launch_mesh_queries(
+    CUdeviceptr input, CUdeviceptr weight, CUdeviceptr activation,
+    CUdeviceptr costs, CUdeviceptr gradients, int states, int horizon,
+    int block_dim, bool overwrite, CUstream stream) const {
+  const auto view = scene_->device_view().meshes;
+  enqueue_mesh_queries(view, make_mesh_data(view), compact_mesh_sweep_, manifest_.compact_mesh_sweep,
+                       mesh_queue_, mesh_query_spheres_.ptr(), collision_->sphere_collision_mask.ptr(),
+                       input, weight, activation, state_dt_.ptr(), costs, gradients, states, horizon,
+                       manifest_.num_spheres, block_dim, overwrite, stream);
+}
+
+SceneDeviceView TrajectoryOptimizerRuntime::collision_view(CUstream stream) const {
+  auto view = scene_->device_view();
+  // Outside graph capture the current scene is authoritative. External
+  // captures can outlive it, so keep the full device-side checks there.
+  bool live = false;
+  if (capture_types_ == ~0u) {
+    cudaStreamCaptureStatus status;
+    CRR_CUDA_CHECK(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &status));
+    live = status == cudaStreamCaptureStatusNone;
+  }
+  const auto contains = [&](ObstacleType type) {
+    if (live) return scene_->obstacle_count(type) > 0;
+    return (capture_types_ & (1u << static_cast<unsigned>(type))) != 0;
+  };
+  if (!contains(ObstacleType::CUBOID)) view.cuboids.capacity = 0;
+  if (!contains(ObstacleType::CAPSULE) && !contains(ObstacleType::SPHERE)) view.capsules.capacity = 0;
+  if (!contains(ObstacleType::CYLINDER)) view.cylinders.capacity = 0;
+  if (!contains(ObstacleType::MESH)) view.meshes.capacity = 0;
+  if (!contains(ObstacleType::VOXEL_GRID)) view.voxel_grids.capacity = 0;
+  return view;
+}
+
 void TrajectoryOptimizerRuntime::launch_world_collision(
     int trajectories, CUstream stream, bool use_metrics) const {
   const int states = trajectories * manifest_.trajectory_steps;
@@ -1413,7 +1463,7 @@ void TrajectoryOptimizerRuntime::launch_world_collision(
         reinterpret_cast<cudaStream_t>(stream)));
     return;
   }
-  const auto view = scene_->device_view();
+  const auto view = collision_view(stream);
   const auto weight =
       use_metrics ? metrics_world_collision_weight_.ptr() : world_collision_weight_.ptr();
   const auto activation = use_metrics ? metrics_collision_activation_distance_.ptr()
@@ -1426,9 +1476,19 @@ void TrajectoryOptimizerRuntime::launch_world_collision(
         if (capacity == 0 || kernel_manifest.cubin.empty()) {
           return;
         }
+        auto input = robot_spheres_.ptr();
+        if constexpr (std::is_same_v<std::decay_t<decltype(obstacle_data)>, MeshDataWarp>) {
+          if (!manifest_.compact_mesh_sweep.cubin.empty()) {
+            launch_mesh_queries(input, weight, activation, world_collision_cost_.ptr(),
+                                world_collision_gradient_.ptr(), states, manifest_.trajectory_steps,
+                                kernel_manifest.block_dim, overwrite, stream);
+            overwrite = false;
+            return;
+          }
+        }
         launch_swept_collision(
             kernel, kernel_manifest, obstacle_data, layers,
-            collision_->sphere_collision_mask.ptr(), robot_spheres_.ptr(),
+            collision_->sphere_collision_mask.ptr(), input,
             weight, activation,
             state_dt_.ptr(), scene_indices_.ptr(), world_collision_cost_.ptr(),
             world_collision_gradient_.ptr(), trajectories,
@@ -1507,7 +1567,7 @@ void TrajectoryOptimizerRuntime::launch_discrete_world_collision_to(
         reinterpret_cast<cudaStream_t>(stream)));
     return;
   }
-  const auto view = scene_->device_view();
+  const auto view = collision_view(stream);
   bool overwrite = true;
   const auto launch =
       [&](int capacity, const auto& obstacle_data, CUdeviceptr layers,
@@ -1516,9 +1576,25 @@ void TrajectoryOptimizerRuntime::launch_discrete_world_collision_to(
         if (capacity == 0 || kernel_manifest.cubin.empty()) {
           return;
         }
+        auto input = robot_spheres;
+        if constexpr (std::is_same_v<std::decay_t<decltype(obstacle_data)>, MeshDataWarp>) {
+          // A horizon of one evaluates only the center, with no speed or sweep term.
+          if (!manifest_.compact_mesh_sweep.cubin.empty()) {
+            launch_mesh_queries(input, metrics_world_collision_weight_.ptr(),
+                                metrics_collision_activation_distance_.ptr(), collision_cost,
+                                collision_gradient, states, 1, kernel_manifest.block_dim, overwrite, stream);
+            overwrite = false;
+            return;
+          }
+          if (static_cast<size_t>(states)*manifest_.num_spheres > mesh_query_spheres_.bytes()/16)
+            throw std::invalid_argument("Mesh validation capacity exceeded");
+          prune_mesh_spheres(view.meshes.grid, input, metrics_collision_activation_distance_.ptr(),
+                             mesh_query_spheres_.ptr(), states, manifest_.num_spheres, stream);
+          input = mesh_query_spheres_.ptr();
+        }
         launch_discrete_collision(
             kernel, kernel_manifest, obstacle_data, layers,
-            collision_->sphere_collision_mask.ptr(), robot_spheres,
+            collision_->sphere_collision_mask.ptr(), input,
             metrics_world_collision_weight_.ptr(),
             metrics_collision_activation_distance_.ptr(), scene_indices_.ptr(),
             collision_cost, collision_gradient, trajectories, horizon,
@@ -1599,29 +1675,8 @@ void TrajectoryOptimizerRuntime::launch_self_collision_to(
   CUdeviceptr pair_distance = self_collision_pair_distance_.ptr();
   CUdeviceptr spheres = robot_spheres;
   CUdeviceptr padding = self_collision_padding_.ptr();
-  CUdeviceptr pairs = self_collision_pairs_.ptr();
-  int batch_size = trajectories;
-  int num_spheres = manifest_.num_spheres;
-  int num_pairs = manifest_.num_self_collision_pairs;
-  std::vector<void*> arguments{
-      &distance,
-      &gradient,
-      &pair_distance,
-      &sparse_index,
-      &spheres,
-      &padding,
-      &weight,
-      &pairs,
-      &batch_size,
-      &horizon,
-      &num_spheres,
-      &num_pairs,
-  };
-  self_collision_kernel_.launch(
-      static_cast<unsigned int>(states),
-      static_cast<unsigned int>(manifest_.self_collision.block_dim),
-      static_cast<unsigned int>(manifest_.self_collision.shared_memory), stream,
-      arguments);
+  self_collision_pairs_.launch(self_collision_kernel_, manifest_.self_collision,
+      distance, gradient, pair_distance, sparse_index, spheres, padding, weight, trajectories, horizon, stream);
 }
 
 void TrajectoryOptimizerRuntime::launch_kinematics_backward(
@@ -2216,7 +2271,7 @@ void TrajectoryOptimizerRuntime::lbfgs_step(CUstream stream) const {
 
 void TrajectoryOptimizerRuntime::optimize_pass(const TrajectoryOptimizationRequest &request,
                                                CUstream stream, int iterations,
-                                               bool continuation) const {
+                                               bool continuation, bool final_pass) const {
   if (!continuation) {
     evaluate(seed_actions_.ptr(), config_.num_seeds, search_costs_.ptr(), search_gradients_.ptr(),
              request, stream);
@@ -2231,7 +2286,8 @@ void TrajectoryOptimizerRuntime::optimize_pass(const TrajectoryOptimizationReque
     evaluate(search_actions_.ptr(), candidates, search_costs_.ptr(),
              search_gradients_.ptr(), request, stream, false);
     line_search(stream);
-    lbfgs_step(stream);
+    // Preserve the history at continuation boundaries (including MPC).
+    if (!final_pass || iteration + 1 < iterations) lbfgs_step(stream);
   }
   // The caller evaluates and validates best_action_ at its final dt. Motion
   // planning updates dt first; MPC retains its fixed phase timing.
@@ -2279,12 +2335,19 @@ void TrajectoryOptimizerRuntime::validate_configurations(
 void TrajectoryOptimizerRuntime::validate_configurations(
     const float *positions, int count, uint8_t *violations, cudaStream_t stream,
     bool check_environment) const {
+  CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
+  enqueue_configuration_validation(positions, count, violations, stream, check_environment);
+}
+
+void TrajectoryOptimizerRuntime::enqueue_configuration_validation(
+    const float* positions, int count, uint8_t* violations, cudaStream_t stream,
+    bool check_environment) const {
   if (!positions || !violations || count <= 0 || count > manifest_.interpolation_buffer_size)
     throw std::invalid_argument("invalid configuration validation buffers or count");
-  CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
   const size_t bytes = static_cast<size_t>(count) * manifest_.num_dof * sizeof(float);
-  CRR_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void *>(validation_position_.ptr()),
-                                positions, bytes, cudaMemcpyDeviceToDevice, stream));
+  auto* input = reinterpret_cast<float*>(validation_position_.ptr());
+  if (input != positions)
+    CRR_CUDA_CHECK(cudaMemcpyAsync(input, positions, bytes, cudaMemcpyDeviceToDevice, stream));
   if (config_.check_effort_limits) {
     CRR_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void *>(validation_velocity_.ptr()), 0, bytes, stream));
     CRR_CUDA_CHECK(cudaMemsetAsync(reinterpret_cast<void *>(validation_acceleration_.ptr()), 0, bytes, stream));
@@ -2888,7 +2951,7 @@ void TrajectoryOptimizerRuntime::begin_optimization(
 
 void TrajectoryOptimizerRuntime::run_optimization_pass(const TrajectoryOptimizationRequest &request,
                                                        int iterations, bool refinement,
-                                                       bool continuation) const {
+                                                       bool continuation, bool final_pass) const {
   const auto stream = reinterpret_cast<CUstream>(request.stream);
   if (continuation) {
     CRR_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void *>(trajectory_dt_.ptr()),
@@ -2896,7 +2959,7 @@ void TrajectoryOptimizerRuntime::run_optimization_pass(const TrajectoryOptimizat
                                    config_.num_seeds * sizeof(float), cudaMemcpyDeviceToDevice,
                                    request.stream));
   }
-  optimize_pass(request, stream, iterations, continuation);
+  optimize_pass(request, stream, iterations, continuation, final_pass);
   if (!refinement)
     CRR_CUDA_CHECK(launch_initial_iteration_count(
         reinterpret_cast<int32_t *>(initial_iterations_.ptr()), iterations, request.stream));
@@ -3038,13 +3101,17 @@ void TrajectoryOptimizerRuntime::with_dense_horizon(
   }
 
   const auto graph = capture_dependencies(primary).graph;
-  cudaGraphConditionalHandle compact, full;
+  cudaGraphConditionalHandle small, compact, full;
+  CRR_CUDA_CHECK(cudaGraphConditionalHandleCreate(&small, graph, 0, 0));
   CRR_CUDA_CHECK(cudaGraphConditionalHandleCreate(&compact, graph, 0, 0));
   CRR_CUDA_CHECK(cudaGraphConditionalHandleCreate(&full, graph, 0, 0));
-  CRR_CUDA_CHECK(launch_dense_horizon_condition(compact, full, counts, config_.num_seeds,
+  CRR_CUDA_CHECK(launch_dense_horizon_condition(small, compact, full, counts, config_.num_seeds,
                                                 COMPACT_DENSE_HORIZON, primary));
   // Allow space for a terminal hold sample. Larger or invalid counts retain
   // the original full-capacity branch, with no host readback on replay.
+  capture_conditional_body(primary, dense_stream_.get(), small, [&](cudaStream_t body) {
+    enqueue(reinterpret_cast<CUstream>(body), COMPACT_DENSE_HORIZON / 2);
+  });
   capture_conditional_body(primary, dense_stream_.get(), compact, [&](cudaStream_t body) {
     enqueue(reinterpret_cast<CUstream>(body), COMPACT_DENSE_HORIZON);
   });
@@ -3099,8 +3166,15 @@ void TrajectoryOptimizerRuntime::finish_optimization(
             scaled + values, scaled + 2 * values, horizon, cuda_stream};
         const auto* violation = validate(validation, true);
         // Dynamic infeasibility may be repaired; preserve seed and pose constraints.
+        const auto model = robot_.model_device_view();
+        const TimeOptGeometry geometry{
+            samples.position, reinterpret_cast<const float*>(validation_global_cumulative_.ptr()),
+            reinterpret_cast<const int16_t*>(model.joint_map),
+            reinterpret_cast<const int16_t*>(model.link_map),
+            reinterpret_cast<const int16_t*>(model.tool_frame_map),
+            dof, horizon, manifest_.num_links, manifest_.num_tool_frames};
         CRR_CUDA_CHECK(launch_timeopt_rank(result.success, violation, counts,
-            seed_valid, pose_valid, result.duration, batch,
+            seed_valid, pose_valid, result.duration, geometry, batch,
             reinterpret_cast<uint8_t*>(retained_success_.ptr()),
             reinterpret_cast<float*>(retained_rank_score_.ptr()),
             reinterpret_cast<TimeOptOverflowSample*>(timeopt_overflow_.ptr()), cuda_stream));
@@ -3185,7 +3259,9 @@ void TrajectoryOptimizerRuntime::optimize(
   cudaStreamCaptureStatus capture;
   CRR_CUDA_CHECK(cudaStreamIsCapturing(request.stream, &capture));
   const bool capturing = capture != cudaStreamCaptureStatusNone;
-  run_optimization_pass(request, std::min(initial_iters, config_.initial_check_interval));
+  const int first_iterations = std::min(initial_iters, config_.initial_check_interval);
+  run_optimization_pass(request, first_iterations, false, false,
+                        finetune_attempts == 0 && first_iterations == initial_iters);
   accumulate_optimization_pass(true, request);
   for (int completed = config_.initial_check_interval; completed < initial_iters;
        completed += config_.initial_check_interval) {
@@ -3194,7 +3270,8 @@ void TrajectoryOptimizerRuntime::optimize(
     const auto resume = [&](cudaStream_t stream) {
       auto active = request;
       active.stream = stream;
-      run_optimization_pass(active, iterations, false, true);
+      run_optimization_pass(active, iterations, false, true,
+                            finetune_attempts == 0 && completed + iterations == initial_iters);
       accumulate_optimization_pass(false, active);
     };
     if (capturing)
@@ -3210,7 +3287,7 @@ void TrajectoryOptimizerRuntime::optimize(
       auto active = request;
       active.stream = stream;
       prepare_finetune_pass(active);
-      run_optimization_pass(active, config_.refinement_iterations, true);
+      run_optimization_pass(active, config_.refinement_iterations, true, false, attempt + 1 == finetune_attempts);
       accumulate_optimization_pass(false, active);
     };
     if (capturing)

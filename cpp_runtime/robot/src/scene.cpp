@@ -47,6 +47,11 @@ ObstacleHandle Scene::add_mesh(const Mesh& mesh) {
   return runtime_->add_mesh(mesh);
 }
 
+ObstacleHandle Scene::add_voxel_mesh(const Mesh& mesh, double pitch,
+                                    const std::vector<std::array<double, 3>>& centers) {
+  return runtime_->add_voxel_mesh(mesh, pitch, centers);
+}
+
 ObstacleHandle Scene::add_voxel_grid(const VoxelGrid& voxel_grid) {
   return runtime_->add_voxel_grid(voxel_grid);
 }

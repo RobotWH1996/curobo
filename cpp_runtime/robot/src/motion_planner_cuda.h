@@ -62,4 +62,28 @@ cudaError_t launch_pose_result_metadata(
     int32_t* output_planning_attempts, uint8_t* success,
     cudaStream_t stream);
 
+inline constexpr int RRT_EDGE_SUBDIVISIONS = 3;
+
+// Use the coarse row followed by the two interior samples of its incoming edge.
+cudaError_t launch_rrt_sample_edges(const float* points, const bool* valid,
+                                    int first, int rows, int points_per_edge,
+                                    int dof, float* samples, cudaStream_t stream);
+
+// Each accepted coarse row certifies the preceding fine intervals as well.
+cudaError_t launch_rrt_reduce_edge_feasibility(
+    const float* points, const bool* valid, const uint8_t* violations,
+    int first, int rows, int points_per_edge, int dof, float resolution,
+    uint8_t* feasible, cudaStream_t stream);
+
+cudaError_t launch_rrt_invert_violations(uint8_t* flags, int count,
+                                         cudaStream_t stream);
+
+cudaError_t launch_rrt_setup_shortcuts(
+    const float* raw_path, const int32_t* path_count,
+    const int32_t* pair_sources, const int32_t* pair_destinations,
+    int plans, int dof, int path_capacity, int raw_path_capacity,
+    int edge_capacity, int state_capacity, float resolution,
+    int32_t* edge_offsets, int32_t* edge_steps, bool* edge_tested,
+    int32_t* status, cudaStream_t stream);
+
 }  // namespace curobo::robot::detail

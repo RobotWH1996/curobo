@@ -915,6 +915,12 @@ def export_ik_kernels(
         collision_metadata["block_dim"] = block_dim
         collision_metadata["max_obstacles"] = capacity
         exported[f"collision_{name}"] = collision_metadata
+        if name == "mesh":
+            from cpp_runtime.robot.kernels.mesh_sweep import compact_mesh_sweep
+            exported["compact_mesh_sweep"] = _export_warp_kernel(
+                compact_mesh_sweep, output_dir, "compact_mesh_sweep", arch,
+                strip_hash=False, block_dim=128,
+            )
     return exported, num_residuals
 
 
@@ -924,7 +930,7 @@ def compile_self_collision_kernel(
     self_collision_config: Any,
     num_spheres: int,
 ) -> dict[str, Any] | None:
-    """Compile cuRobo's current max-pair self-collision cost and gradient."""
+    """Export the Python max-pair policy, keeping exact pairs as the topology source."""
     if (
         self_collision_config is None
         or self_collision_config.collision_pairs is None
@@ -940,10 +946,26 @@ def compile_self_collision_kernel(
     max_threads = int(self_collision_config.max_threads_per_block)
     block_dim = min(max_threads, num_pairs)
     block_dim = min(((block_dim + 31) // 32) * 32, max_threads)
-    requested_symbol = (
-        "curobo::geometry::self_collision::self_collision_exact_distance_kernel"
-        f"<0, false, true, {num_spheres}, {num_pairs}, {block_dim}>"
-    )
+    metadata = {}
+    shared_memory = 16 * num_spheres
+    source = "curobo_self_collision_kernel"
+    if self_collision_config.use_link_aabb:
+        links = self_collision_config.num_collision_links
+        groups = self_collision_config.num_link_pairs
+        block_dim = min(max_threads, max(32, groups * 32))
+        shared_memory += 32 * links
+        requested_symbol = (
+            "curobo::geometry::self_collision::self_collision_link_aabb_distance_kernel"
+            f"<0, true, {num_spheres}, {groups}, {links}, {block_dim}>"
+        )
+        # Incompatible argument list. Old runtimes must reject this artifact.
+        source = "curobo_self_collision_link_aabb"
+        metadata = dict(num_collision_links=links, num_link_pairs=groups)
+    else:
+        requested_symbol = (
+            "curobo::geometry::self_collision::self_collision_exact_distance_kernel"
+            f"<0, false, true, {num_spheres}, {num_pairs}, {block_dim}>"
+        )
     cubin_name, symbols = _compile_cuda_specializations(
         output_dir,
         arch,
@@ -956,8 +978,9 @@ def compile_self_collision_kernel(
         "cubin": cubin_name,
         "symbol": symbols.get(requested_symbol, requested_symbol),
         "requested_symbol": requested_symbol,
-        "source": "curobo_self_collision_kernel",
-        "shared_memory": num_spheres * 4 * 4,
+        "source": source,
+        "shared_memory": shared_memory,
+        **metadata,
         "block_dim": block_dim,
         "num_pairs": num_pairs,
     }
@@ -1896,6 +1919,12 @@ def export_trajopt_kernels(
             )
             metadata["max_obstacles"] = capacity
             kernels[f"collision_{name}"] = metadata
+            if name == "mesh":
+                from cpp_runtime.robot.kernels.mesh_sweep import compact_mesh_sweep
+                kernels["compact_mesh_sweep"] = _export_warp_kernel(
+                    compact_mesh_sweep, output_dir, "compact_mesh_sweep", arch,
+                    strip_hash=False, block_dim=128,
+                )
 
             metrics_collision_kernel = get_tiled_collision_kernel(
                 capacity, horizon, num_spheres, block_dim

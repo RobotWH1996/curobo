@@ -51,9 +51,13 @@ namespace curobo{
         const int32_t* link_sphere_offsets,
         const int num_collision_links)
       {
-        for (int link_idx = threadIdx.x;
+        // Keep one group per link, including the last partial warp.
+        constexpr int width = 8;
+        const int lane = threadIdx.x % width;
+        const unsigned mask = ((1u << width) - 1) << ((threadIdx.x % 32) - lane);
+        for (int link_idx = threadIdx.x / width;
              link_idx < num_collision_links;
-             link_idx += blockDim.x)
+             link_idx += blockDim.x / width)
         {
           float lower_x = CUDART_INF_F;
           float lower_y = CUDART_INF_F;
@@ -64,7 +68,7 @@ namespace curobo{
           bool has_active_sphere = false;
           const int sphere_start = link_sphere_offsets[link_idx];
           const int sphere_end = link_sphere_offsets[link_idx + 1];
-          for (int index = sphere_start; index < sphere_end; ++index)
+          for (int index = sphere_start + lane; index < sphere_end; index += width)
           {
             const float4 sphere = spheres_shared[link_sphere_indices[index]];
             if (sphere.w >= 0.0f)
@@ -79,6 +83,17 @@ namespace curobo{
             }
           }
 
+          for (int step = width / 2; step; step /= 2)
+          {
+            lower_x = fminf(lower_x, ::__shfl_down_sync(mask, lower_x, step, width));
+            lower_y = fminf(lower_y, ::__shfl_down_sync(mask, lower_y, step, width));
+            lower_z = fminf(lower_z, ::__shfl_down_sync(mask, lower_z, step, width));
+            upper_x = fmaxf(upper_x, ::__shfl_down_sync(mask, upper_x, step, width));
+            upper_y = fmaxf(upper_y, ::__shfl_down_sync(mask, upper_y, step, width));
+            upper_z = fmaxf(upper_z, ::__shfl_down_sync(mask, upper_z, step, width));
+          }
+          has_active_sphere = ::__any_sync(mask, has_active_sphere);
+          if (lane) continue;
           float4 lower = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
           float4 upper = make_float4(0.0f, 0.0f, 0.0f, -1.0f);
           if (has_active_sphere)
@@ -443,48 +458,35 @@ namespace curobo{
            const uint32_t warp_idx = threadIdx.x / 32;
            const uint32_t num_warps = num_threads_per_block / 32;
 
-           for (uint32_t link_pair_idx = warp_idx;
-                link_pair_idx < num_link_pairs;
-                link_pair_idx += num_warps)
+           // Evaluate 32 broad-phase bounds together. Iterate set bits from
+           // low to high so each lane sees the original sphere pairs in order.
+           for (uint32_t base = warp_idx; base < num_link_pairs; base += 32 * num_warps)
            {
-             int pair_start = 0;
-             int pair_end = 0;
-             int overlaps = 0;
-             if (lane_idx == 0)
+             const uint32_t idx = base + lane_idx * num_warps;
+             bool overlaps = false;
+             if (idx < num_link_pairs)
              {
-               const short2 link_pair =
-                 reinterpret_cast<const short2*>(link_pairs)[link_pair_idx];
+               const short2 links = reinterpret_cast<const short2*>(link_pairs)[idx];
                overlaps = link_aabbs_overlap(
-                 link_aabbs[2 * link_pair.x],
-                 link_aabbs[2 * link_pair.x + 1],
-                 link_aabbs[2 * link_pair.y],
-                 link_aabbs[2 * link_pair.y + 1]);
-               pair_start = link_pair_offsets[link_pair_idx];
-               pair_end = link_pair_offsets[link_pair_idx + 1];
+                 link_aabbs[2 * links.x], link_aabbs[2 * links.x + 1],
+                 link_aabbs[2 * links.y], link_aabbs[2 * links.y + 1]);
              }
-             overlaps = ::__shfl_sync(curobo::common::fullMask, overlaps, 0);
-             pair_start = ::__shfl_sync(curobo::common::fullMask, pair_start, 0);
-             pair_end = ::__shfl_sync(curobo::common::fullMask, pair_end, 0);
-             if (overlaps == 0)
+             unsigned hits = ::__ballot_sync(curobo::common::fullMask, overlaps);
+             while (hits)
              {
-               continue;
-             }
-
-             for (int pair_idx = pair_start + lane_idx;
-                  pair_idx < pair_end;
-                  pair_idx += 32)
-             {
-               const short2 sphere_pair =
-                 reinterpret_cast<const short2*>(pair_locations)[pair_idx];
-               const float4 sphere_a = spheres_shared[sphere_pair.x];
-               const float4 sphere_b = spheres_shared[sphere_pair.y];
-               const float valid_mask =
-                 (sphere_a.w >= 0.0f && sphere_b.w >= 0.0f) ? 1.0f : 0.0f;
-               const float distance =
-                 sphere_squared_distance_fused(sphere_a, sphere_b) * valid_mask;
-               max_d = max(
-                 max_d,
-                 CollisionPair(distance, sphere_pair.x, sphere_pair.y));
+               const uint32_t pair = base + (::__ffs(hits) - 1) * num_warps;
+               hits &= hits - 1;
+               const int begin = link_pair_offsets[pair];
+               const int end = link_pair_offsets[pair + 1];
+               for (int i = begin + lane_idx; i < end; i += 32)
+               {
+                 const short2 spheres = reinterpret_cast<const short2*>(pair_locations)[i];
+                 const float4 a = spheres_shared[spheres.x];
+                 const float4 b = spheres_shared[spheres.y];
+                 const float valid = (a.w >= 0.0f && b.w >= 0.0f) ? 1.0f : 0.0f;
+                 max_d = max(max_d, CollisionPair(
+                   sphere_squared_distance_fused(a, b) * valid, spheres.x, spheres.y));
+               }
              }
            }
 

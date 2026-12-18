@@ -3,6 +3,7 @@
 #include "motion_planner_runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -11,19 +12,372 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "cuda_check.h"
+#include "curobo_robot_runtime/scene.h"
 #include "grasp_collision_runtime.h"
 #include "ik_runtime.h"
 #include "motion_planner_cuda.h"
 #include "rrt_runtime.h"
 #include "trajectory_optimizer_runtime.h"
+#include "trajectory_timeopt_cuda.h"
 #include "trajectory_waypoints_cuda.h"
 #include "warp_abi.h"
 
 namespace curobo::robot::detail {
+
+namespace {
+
+struct SeedBend {
+  int joint;
+  float offset;
+  float peak;
+};
+
+struct DirectSeed {
+  int endpoint;
+  std::array<SeedBend, 2> bends;
+  int violations{0};
+  float tool_cost{0.0F};
+  float length{0.0F};
+};
+
+struct LocalSeed {
+  std::vector<float> offset;
+  float peak{0.5F};
+  int violations{0};
+  float penetration{0.F};
+  float travel{0.F};
+};
+
+// At equal collision quality favor short, monotone initial paths. Penalize
+// only the part of each step that moves against its endpoint displacement.
+float seed_motion_cost(const float* path, int steps, int dof) {
+  constexpr float REVERSE_WEIGHT = .35F;
+  float length = 0.F, reverse = 0.F;
+  for (int k = 1; k < steps; ++k) {
+    float squared = 0.F;
+    for (int j = 0; j < dof; ++j) {
+      const float delta = path[k * dof + j] - path[(k - 1) * dof + j];
+      const float net = path[(steps - 1) * dof + j] - path[j];
+      squared += delta * delta;
+      reverse += std::abs(delta) - std::copysign(1.F, net) * delta;
+    }
+    length += std::sqrt(squared);
+  }
+  return length + REVERSE_WEIGHT * reverse;
+}
+
+void sample_local_seed(const LocalSeed& seed, const float* start, const float* goal,
+                       int dof, int steps, float* path) {
+  for (int i = 0; i < steps; ++i) {
+    const float u = static_cast<float>(i) / (steps - 1);
+    const float t = u < seed.peak ? u / seed.peak : (1.F - u) / (1.F - seed.peak);
+    const float bend = t * t * (3.F - 2.F * t);
+    for (int j = 0; j < dof; ++j)
+      path[i * dof + j] = (1.F - u) * start[j] + u * goal[j] + bend * seed.offset[j];
+  }
+}
+
+template <typename Screen>
+std::vector<LocalSeed> improve_local_seeds(const float* start, const float* goal, int dof,
+                                          const Screen& screen, float obstruction) {
+  constexpr int probe_steps = 21;
+  constexpr size_t retained = 4;
+  std::vector<LocalSeed> best{{std::vector<float>(dof)}};
+  for (int pass = 0; pass < 4; ++pass) {
+    std::vector<LocalSeed> probes = best;
+    for (const auto& seed : best) {
+      for (const float peak : {0.22F, 0.38F, 0.5F, 0.62F, 0.78F}) {
+        if (obstruction > 0.F && std::abs(peak - obstruction) > 0.23F) continue;
+        for (int joint = 0; joint < dof; ++joint) {
+          for (const float delta : {-0.65F, -0.35F, -0.16F, -0.06F, 0.06F, 0.16F, 0.35F, 0.65F}) {
+            auto& probe = probes.emplace_back(seed);
+            probe.peak = peak;
+            probe.offset[joint] += delta;
+          }
+        }
+      }
+    }
+    // All bends are zero at both ends. Check each endpoint once for this
+    // batch, preserving the original order of additions in every score.
+    constexpr size_t interior = probe_steps - 2;
+    const size_t last = 1 + probes.size() * interior;
+    std::vector<float> states((last + 1) * dof);
+    std::vector<uint8_t> violations(last + 1);
+    std::vector<float> world(violations.size()), self(violations.size());
+    std::vector<float> path(probe_steps * dof);
+    std::copy_n(start, dof, states.data());
+    std::copy_n(goal, dof, states.data() + last * dof);
+    for (size_t i = 0; i < probes.size(); ++i) {
+      sample_local_seed(probes[i], start, goal, dof, probe_steps, path.data());
+      probes[i].travel = seed_motion_cost(path.data(), probe_steps, dof);
+      std::copy_n(path.data() + dof, interior * dof, states.data() + (1 + i * interior) * dof);
+    }
+    screen(states, violations, nullptr, nullptr, world.data(), self.data());
+    const auto penalty = [&](size_t row) {
+      return std::log1p(std::max(0.F, world[row] + self[row]));
+    };
+    const float start_cost = penalty(0), goal_cost = penalty(last);
+    for (size_t i = 0; i < probes.size(); ++i) {
+      probes[i].violations = (violations[0] != 0) + (violations[last] != 0);
+      probes[i].penetration = start_cost;
+      for (size_t row = 1 + i * interior; row < 1 + (i + 1) * interior; ++row) {
+        probes[i].violations += violations[row] != 0;
+        probes[i].penetration += penalty(row);
+      }
+      probes[i].penetration += goal_cost;
+    }
+    std::stable_sort(probes.begin(), probes.end(), [](const auto& a, const auto& b) {
+      return std::tie(a.violations, a.penetration, a.travel) <
+             std::tie(b.violations, b.penetration, b.travel);
+    });
+    best.clear();
+    for (auto& probe : probes) {
+      const bool similar = std::any_of(best.begin(), best.end(), [&](const auto& other) {
+        float squared = 0.F;
+        for (int j = 0; j < dof; ++j) {
+          const float delta = probe.offset[j] - other.offset[j];
+          squared += delta * delta;
+        }
+        return squared < .016F && std::abs(probe.peak - other.peak) < .20F;
+      });
+      if (!similar) best.push_back(std::move(probe));
+      if (best.size() == retained) break;
+    }
+  }
+  return best;
+}
+
+float tool_path_cost(const float* xyz, const float* wxyz, int steps, int tools) {
+  const auto distance = [](const float* a, const float* b) {
+    return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  };
+  const auto angle = [](const float* a, const float* b) {
+    const float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    return 2.0F * std::acos(std::min(1.0F, std::abs(dot)));
+  };
+  float cost = 0.0F;
+  for (int tool = 0; tool < tools; ++tool) {
+    const float* p = xyz + 3 * tool;
+    const float* q = wxyz + 4 * tool;
+    float travel = 0.0F, rotation = 0.0F;
+    for (int i = 1; i < steps; ++i) {
+      const int current = i * tools, previous = current - tools;
+      travel += distance(p + 3 * current, p + 3 * previous);
+      rotation += angle(q + 4 * current, q + 4 * previous);
+    }
+    const int last = (steps - 1) * tools;
+    const float extra_travel = std::max(0.0F, travel - distance(p, p + 3 * last));
+    const float extra_rotation = std::max(0.0F, rotation - angle(q, q + 4 * last));
+    cost = std::max(cost, extra_travel + 0.05F * extra_rotation);
+  }
+  return cost;
+}
+
+void sample_direct_seed(const DirectSeed& seed, const float* start,
+                        const float* goal, int dof, int steps, float* path) {
+  for (int i = 0; i < steps; ++i) {
+    const float u = static_cast<float>(i) / (steps - 1);
+    float* row = path + i * dof;
+    for (int j = 0; j < dof; ++j) row[j] = (1.0F - u) * start[j] + u * goal[j];
+    for (const auto& bend : seed.bends) {
+      if (bend.offset == 0.0F) continue;
+      const float t = u < bend.peak ? u / bend.peak : (1.0F - u) / (1.0F - bend.peak);
+      row[bend.joint] += bend.offset * t * t * (3.0F - 2.0F * t);
+    }
+  }
+}
+
+// Probe a bounded family of smooth local bends with the same collision model
+// TrajOpt uses. These are optimizer initial guesses, not executable paths.
+std::vector<std::vector<float>> direct_seed_paths(
+    const TrajectoryOptimizerRuntime& optimizer, const MotionPlanningRequest& request,
+    float* device_positions, uint8_t* device_violations,
+    const float* device_starts, const float* device_goals, const void* tool_positions,
+    const void* tool_quaternions, const void* world_cost, const void* self_cost,
+    int seeds, int dof, int steps, bool repair, const std::vector<float>& phases) {
+  constexpr int probe_steps = 17;
+  const auto info = optimizer.info();
+  const int capacity = info.interpolation_buffer_size;
+  const int tools = info.num_tool_frames;
+  const auto stream = request.stream;
+  const size_t endpoint_size = static_cast<size_t>(seeds) * dof;
+  std::vector<float> starts(endpoint_size), goals(endpoint_size);
+  std::vector<uint8_t> valid(seeds, 1);
+  CRR_CUDA_CHECK(cudaMemcpyAsync(starts.data(), device_starts, endpoint_size * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream));
+  CRR_CUDA_CHECK(cudaMemcpyAsync(goals.data(), device_goals, endpoint_size * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream));
+  if (request.seed_valid != nullptr) {
+    CRR_CUDA_CHECK(cudaMemcpyAsync(valid.data(), request.seed_valid, valid.size(),
+                                  cudaMemcpyDeviceToHost, stream));
+  }
+  CRR_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  // The probe owns the validation buffers until its stream is synchronized.
+  // Every batch overwrites both the active rows and their violation flags.
+  const auto screen = [&](const std::vector<float>& positions, std::vector<uint8_t>& violations,
+                          float* xyz = nullptr, float* wxyz = nullptr,
+                          float* world = nullptr, float* self = nullptr) {
+    for (int begin = 0; begin < static_cast<int>(violations.size()); begin += capacity) {
+      const int count = std::min(capacity, static_cast<int>(violations.size()) - begin);
+      const size_t bytes = static_cast<size_t>(count) * dof * sizeof(float);
+      CRR_CUDA_CHECK(cudaMemcpyAsync(device_positions, positions.data() + begin * dof, bytes,
+                                    cudaMemcpyHostToDevice, stream));
+      optimizer.validate_configurations(device_positions, count, device_violations, stream);
+      CRR_CUDA_CHECK(cudaMemcpyAsync(violations.data() + begin, device_violations, count,
+                                    cudaMemcpyDeviceToHost, stream));
+      if (xyz) {
+        const size_t states = static_cast<size_t>(count) * tools;
+        CRR_CUDA_CHECK(cudaMemcpyAsync(xyz + begin * tools * 3, tool_positions,
+                                      states * 3 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CRR_CUDA_CHECK(cudaMemcpyAsync(wxyz + begin * tools * 4, tool_quaternions,
+                                      states * 4 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      }
+      if (world) {
+        CRR_CUDA_CHECK(cudaMemcpyAsync(world + begin, world_cost, count * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream));
+        CRR_CUDA_CHECK(cudaMemcpyAsync(self + begin, self_cost, count * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream));
+      }
+    }
+    CRR_CUDA_CHECK(cudaStreamSynchronize(stream));
+  };
+
+  // Duplicate start/goal pairs should get different initial paths across GPU slots.
+  std::vector<int> representative(seeds);
+  for (int seed = 0; seed < seeds; ++seed) {
+    representative[seed] = seed;
+    for (int earlier = 0; earlier < seed; ++earlier) {
+      if (!valid[earlier]) continue;
+      if (std::equal(starts.data() + seed * dof, starts.data() + (seed + 1) * dof,
+                     starts.data() + earlier * dof) &&
+          std::equal(goals.data() + seed * dof, goals.data() + (seed + 1) * dof,
+                     goals.data() + earlier * dof)) {
+        representative[seed] = earlier;
+        break;
+      }
+    }
+  }
+
+  std::vector<float> endpoints = starts;
+  endpoints.insert(endpoints.end(), goals.begin(), goals.end());
+  std::vector<uint8_t> endpoint_violations(2 * seeds);
+  screen(endpoints, endpoint_violations);
+
+  if (repair) {
+    // Improve whole seed paths using bounded joint-space perturbations. Endpoints
+    // are fixed, and the final spline still goes through ordinary TrajOpt.
+    std::vector<std::vector<LocalSeed>> local(seeds);
+    for (int seed = 0; seed < seeds; ++seed) {
+      if (!valid[seed] || representative[seed] != seed || endpoint_violations[seed] ||
+          endpoint_violations[seeds + seed]) continue;
+      local[seed] = improve_local_seeds(starts.data() + seed * dof,
+                                        goals.data() + seed * dof, dof, screen,
+                                        phases.empty() ? 0.F : phases[seed]);
+    }
+    if (std::all_of(local.begin(), local.end(), [](const auto& rows) { return rows.empty(); })) return {};
+    const LocalSeed straight{std::vector<float>(dof)};
+    std::vector<std::vector<float>> paths;
+    std::vector<size_t> next(seeds);
+    for (int batch = 0; batch < 2; ++batch) {
+      auto& path = paths.emplace_back(static_cast<size_t>(seeds) * steps * dof);
+      for (int seed = 0; seed < seeds; ++seed) {
+        const int index = representative[seed];
+        const auto& options = local[index];
+        const auto& candidate = options.empty() ? straight : options[next[index]++ % options.size()];
+        sample_local_seed(candidate, starts.data() + seed * dof, goals.data() + seed * dof,
+                          dof, steps, path.data() + static_cast<size_t>(seed) * steps * dof);
+      }
+    }
+    return paths;
+  }
+
+  const auto shorter_safer = [](const auto& left, const auto& right) {
+    return std::tie(left.violations, left.tool_cost, left.length) <
+           std::tie(right.violations, right.tool_cost, right.length);
+  };
+  const auto score = [&](std::vector<DirectSeed>& candidates) {
+    std::vector<float> samples(candidates.size() * probe_steps * dof);
+    std::vector<uint8_t> violations(candidates.size() * probe_steps);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      auto& candidate = candidates[i];
+      float* path = samples.data() + i * probe_steps * dof;
+      sample_direct_seed(candidate, starts.data() + candidate.endpoint * dof,
+                         goals.data() + candidate.endpoint * dof, dof, probe_steps, path);
+      candidate.length = seed_motion_cost(path, probe_steps, dof);
+    }
+    std::vector<float> xyz(violations.size() * tools * 3), wxyz(violations.size() * tools * 4);
+    screen(samples, violations, xyz.data(), wxyz.data());
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const auto begin = violations.begin() + i * probe_steps;
+      candidates[i].violations = std::count_if(begin, begin + probe_steps,
+                                              [](uint8_t value) { return value != 0; });
+      candidates[i].tool_cost = tool_path_cost(xyz.data() + i * probe_steps * tools * 3,
+                                               wxyz.data() + i * probe_steps * tools * 4,
+                                               probe_steps, tools);
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), shorter_safer);
+  };
+
+  std::vector<DirectSeed> ranked;
+  for (int seed = 0; seed < seeds; ++seed) {
+    if (!valid[seed] || representative[seed] != seed || endpoint_violations[seed] ||
+        endpoint_violations[seeds + seed]) continue;
+    for (int joint = 0; joint < dof; ++joint) {
+      for (float peak : {0.33F, 0.67F}) {
+        for (float offset : {-0.72F, -0.36F, -0.18F, 0.18F, 0.36F, 0.72F}) {
+          ranked.push_back({seed, {{{joint, offset, peak}, {}}}});
+        }
+      }
+    }
+  }
+  if (ranked.empty()) return {};
+  score(ranked);
+
+  std::vector<DirectSeed> paired;
+  for (int seed = 0; seed < seeds; ++seed) {
+    std::vector<SeedBend> best;
+    for (const auto& candidate : ranked) {
+      if (candidate.endpoint != seed) continue;
+      const auto bend = candidate.bends.front();
+      if (std::any_of(best.begin(), best.end(), [&](const auto& other) {
+            return other.joint == bend.joint;
+          })) continue;
+      for (const auto& other : best) paired.push_back({seed, {{other, bend}}});
+      best.push_back(bend);
+      if (best.size() == 4) break;
+    }
+  }
+  if (!paired.empty()) {
+    score(paired);
+    ranked.insert(ranked.end(), paired.begin(), paired.end());
+    std::inplace_merge(ranked.begin(), ranked.end() - paired.size(), ranked.end(), shorter_safer);
+  }
+
+  std::vector<std::vector<DirectSeed>> by_endpoint(seeds);
+  for (const auto& candidate : ranked) by_endpoint[candidate.endpoint].push_back(candidate);
+
+  std::vector<std::vector<float>> paths;
+  std::vector<size_t> next(seeds);
+  for (int batch = 0; batch < 2; ++batch) {
+    auto& path = paths.emplace_back(static_cast<size_t>(seeds) * steps * dof);
+    for (int seed = 0; seed < seeds; ++seed) {
+      const int index = representative[seed];
+      DirectSeed candidate{seed, {}};
+      if (next[index] < by_endpoint[index].size()) candidate = by_endpoint[index][next[index]++];
+      sample_direct_seed(candidate, starts.data() + seed * dof, goals.data() + seed * dof,
+                         dof, steps, path.data() + static_cast<size_t>(seed) * steps * dof);
+    }
+  }
+  return paths;
+}
+
+}  // namespace
 
 RrtDiagnostics MotionPlannerRuntime::last_rrt_diagnostics() const {
   if (last_rrt_calls_ == 0) return {};
@@ -243,9 +597,10 @@ MotionPlannerRuntime::MotionPlannerRuntime(
       artifact_directory_, inverse_kinematics_config, scene);
   auto collision = inverse_kinematics_->runtime_->collision_model();
   grasp_collision_workspace_ = std::make_unique<GraspCollisionWorkspace>(*collision);
-  rrt_ = std::make_unique<RrtRuntime>(artifact_directory_, config_.rrt, scene, collision);
   trajectory_optimizer_ = std::make_unique<TrajectoryOptimizerRuntime>(
       artifact_directory_, config_.trajectory_optimization, scene, collision);
+  rrt_ = std::make_unique<RrtRuntime>(artifact_directory_, config_.rrt, scene, collision,
+                                      trajectory_optimizer_.get());
   // Separate graph/workspace ownership; link-local geometry is shared before FK.
   grasp_inverse_kinematics_ = std::make_unique<InverseKinematics>(
       *inverse_kinematics_, inverse_kinematics_config);
@@ -271,9 +626,9 @@ MotionPlannerRuntime::~MotionPlannerRuntime() {
   }
   grasp_inverse_kinematics_.reset();
   inverse_kinematics_.reset();
+  rrt_.reset();
   trajectory_optimizer_.reset();
   seed_fitter_.reset();
-  rrt_.reset();
   if (internal_stream_ != nullptr) {
     cudaStreamDestroy(internal_stream_);
     internal_stream_ = nullptr;
@@ -753,6 +1108,7 @@ void MotionPlannerRuntime::load_fit_artifact() {
 }
 
 void MotionPlannerRuntime::allocate_workspace() {
+  probe_violations_.allocate(trajectory_optimizer_->info().interpolation_buffer_size * sizeof(uint8_t));
   const int waypoint_values = trajectory_optimizer_->info().native_horizon() *
                               trajectory_optimizer_->info().num_tool_frames;
   waypoint_reference_positions_.allocate(waypoint_values * 3 * sizeof(float));
@@ -968,6 +1324,14 @@ void MotionPlannerRuntime::fit_seed_knots(
       static_cast<unsigned int>(manifest_.prepare_seed_paths.shared_memory),
       stream, fit_arguments);
 
+  if (use_linear_path && seeds > 1) {
+    CRR_CUDA_CHECK(launch_spread_direct_seeds(
+        reinterpret_cast<float*>(dense_path_.ptr()),
+        reinterpret_cast<const float*>(fitted_seed_starts_.ptr()),
+        reinterpret_cast<const float*>(fitted_seed_goals_.ptr()), seeds, steps, dof, cuda_stream,
+        reinterpret_cast<const float*>(fitted_seed_start_velocities_.ptr()),
+        reinterpret_cast<const float*>(fitted_seed_start_accelerations_.ptr())));
+  }
   TrajectorySeedFitterRequest fitter_request;
   fitter_request.target_position =
       reinterpret_cast<const float*>(dense_path_.ptr());
@@ -1127,7 +1491,17 @@ bool MotionPlannerRuntime::optimize_trajectory(
   const auto milliseconds = [](Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   };
-  if (graph->executable == nullptr || !same_graph_request(graph->request, request)) {
+  // Reuse the captured work only for the same obstacle families. All actual
+  // poses, enabled flags, counts and mesh handles are read on the device.
+  unsigned types = 0;
+  if (scene_handle_) {
+    for (auto type : {ObstacleType::CUBOID, ObstacleType::CAPSULE, ObstacleType::SPHERE,
+                      ObstacleType::CYLINDER, ObstacleType::MESH, ObstacleType::VOXEL_GRID})
+      if (scene_handle_->obstacle_count(type)) types |= 1u << static_cast<unsigned>(type);
+  }
+  if (types & (1u << static_cast<unsigned>(ObstacleType::MESH))) types = ~0u;
+  if (graph->executable == nullptr || graph->obstacle_types != types ||
+      !same_graph_request(graph->request, request)) {
     destroy_graph(graph);
     CRR_CUDA_CHECK(cudaStreamSynchronize(request.stream));
     const auto capture_start = Clock::now();
@@ -1135,11 +1509,14 @@ bool MotionPlannerRuntime::optimize_trajectory(
     bool capture_active = true;
     try {
       // Conditional nodes own continuation, refinement, and fallback.
+      trajectory_optimizer_->capture_types_ = types;
       trajectory_optimizer_->optimize(request);
+      trajectory_optimizer_->capture_types_ = ~0u;
       CRR_CUDA_CHECK(cudaStreamEndCapture(request.stream, &graph->graph));
       capture_active = false;
       CRR_CUDA_CHECK(cudaGraphInstantiate(&graph->executable, graph->graph, 0));
     } catch (...) {
+      trajectory_optimizer_->capture_types_ = ~0u;
       if (capture_active) {
         cudaGraph_t abandoned_graph = nullptr;
         cudaStreamEndCapture(request.stream, &abandoned_graph);
@@ -1149,6 +1526,7 @@ bool MotionPlannerRuntime::optimize_trajectory(
       throw;
     }
     graph->request = request;
+    graph->obstacle_types = types;
     last_trajopt_graph_timing_.capture_ms += milliseconds(capture_start);
     ++last_trajopt_graph_timing_.captures;
   }
@@ -1162,7 +1540,8 @@ bool MotionPlannerRuntime::optimize_trajectory(
 
 void MotionPlannerRuntime::plan(const MotionPlanningRequest& request,
                                 bool reset_rrt_samples,
-                                bool allow_retained_rrt_seed) const {
+                                bool allow_retained_rrt_seed,
+                                const MotionPlanner::SeedProposal* proposal, bool more_endpoints) const {
   if (request.outer_iterations <= 0 && request.outer_iterations != -1) {
     throw std::invalid_argument("outer_iterations must be positive or -1 to use max_iterations");
   }
@@ -1284,7 +1663,7 @@ void MotionPlannerRuntime::plan(const MotionPlanningRequest& request,
       reinterpret_cast<int32_t*>(staged_selected_seed_.ptr());
   stable_request.stream = stream;
   plan_impl(stable_request, false, &default_trajopt_graphs_,
-            allow_retained_rrt_seed);
+            allow_retained_rrt_seed, proposal, more_endpoints);
 
   const auto trajectory_values =
       static_cast<size_t>(manifest_.trajectory_steps) * dof;
@@ -1325,7 +1704,8 @@ bool MotionPlannerRuntime::plan_impl(
     const MotionPlanningRequest& request,
     bool activate_repaired_seeds,
     TrajoptGraphCache* graph_cache,
-    bool allow_retained_rrt_seed) const {
+    bool allow_retained_rrt_seed,
+    const MotionPlanner::SeedProposal* proposal, bool more_endpoints) const {
   CRR_CUDA_CHECK(
       cudaSetDevice(config_.trajectory_optimization.device_ordinal));
   if (request.start_position == nullptr || request.goal_position == nullptr ||
@@ -1409,6 +1789,86 @@ bool MotionPlannerRuntime::plan_impl(
     if (optimize(&graph_cache->trajectory)) {
       set_rrt_outputs(active_request, false, stream);
       return true;
+    }
+    if (!active_request.constrain_tool_path && !active_request.track_waypoints) {
+      const auto solve_local = [&](const auto& paths) {
+        for (const auto& path : paths) {
+          CRR_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(dense_path_.ptr()), path.data(),
+                                        path.size() * sizeof(float), cudaMemcpyHostToDevice, cuda_stream));
+          fit_seed_knots(active_request, false, stream);
+          if (optimize(&graph_cache->trajectory)) {
+            set_rrt_outputs(active_request, false, stream);
+            return true;
+          }
+        }
+        return false;
+      };
+      std::vector<float> phases;
+      if (proposal && *proposal) {
+        auto path = (*proposal)();
+        if (!path.empty()) {
+          const size_t expected = static_cast<size_t>(config_.trajectory_optimization.num_seeds) *
+                                  manifest_.trajectory_steps * manifest_.num_dof;
+          if (path.size() != expected ||
+              !std::all_of(path.begin(), path.end(), [](float q) { return std::isfinite(q); }))
+            throw std::invalid_argument("invalid direct seed path");
+          // Concentrate the expensive coordinate probes near the largest
+          // departure from the chord, independently for each GPU slot.
+          const int steps = manifest_.trajectory_steps;
+          const int dof = manifest_.num_dof;
+          phases.resize(config_.trajectory_optimization.num_seeds);
+          for (size_t seed = 0; seed < phases.size(); ++seed) {
+            const auto* q = path.data() + seed * steps * dof;
+            float peak = 1e-8F;
+            for (int i = 1; i < steps - 1; ++i) {
+              const float u = static_cast<float>(i) / (steps - 1);
+              float norm = 0.F;
+              for (int j = 0; j < dof; ++j) {
+                const float d = q[i * dof + j] - ((1.F - u) * q[j] + u * q[(steps - 1) * dof + j]);
+                norm += d * d;
+              }
+              if (norm > peak) {
+                peak = norm;
+                phases[seed] = u;
+              }
+            }
+          }
+          if (solve_local(std::array<std::vector<float>, 1>{std::move(path)})) return true;
+        }
+      }
+      const bool refine_first = !more_endpoints && !phases.empty();
+      for (const bool repair : {refine_first, !refine_first}) {
+        // The guided caller can change the IK branch before paying for a full
+        // coordinate search. Ordinary plan_optimized retains the full search.
+        if (more_endpoints && repair) break;
+        const auto paths = direct_seed_paths(
+          *trajectory_optimizer_, active_request,
+          reinterpret_cast<float*>(trajectory_optimizer_->validation_position_.ptr()),
+          reinterpret_cast<uint8_t*>(probe_violations_.ptr()),
+          reinterpret_cast<const float*>(fitted_seed_starts_.ptr()),
+          reinterpret_cast<const float*>(fitted_seed_goals_.ptr()),
+          reinterpret_cast<const void*>(trajectory_optimizer_->validation_link_position_.ptr()),
+          reinterpret_cast<const void*>(trajectory_optimizer_->validation_link_quaternion_.ptr()),
+          reinterpret_cast<const void*>(trajectory_optimizer_->validation_world_collision_cost_.ptr()),
+          reinterpret_cast<const void*>(trajectory_optimizer_->validation_self_collision_cost_.ptr()),
+          config_.trajectory_optimization.num_seeds, manifest_.num_dof, manifest_.trajectory_steps,
+          repair, phases);
+        if (solve_local(paths)) return true;
+        if (repair && !paths.empty()) {
+          // Let the optimizer react to nearby obstacles earlier. Dense metrics
+          // retain their own collision distance and acceptance settings.
+          auto* activation = reinterpret_cast<float*>(trajectory_optimizer_->collision_activation_distance_.ptr());
+          const float original = trajectory_optimizer_->config().collision_activation_distance;
+          const float clearance = original + 0.0075F;
+          CRR_CUDA_CHECK(cudaMemcpyAsync(activation, &clearance, sizeof(clearance),
+                                        cudaMemcpyHostToDevice, cuda_stream));
+          const bool improved = solve_local(paths);
+          CRR_CUDA_CHECK(cudaMemcpyAsync(activation, &original, sizeof(original),
+                                        cudaMemcpyHostToDevice, cuda_stream));
+          CRR_CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+          if (improved) return true;
+        }
+      }
     }
   }
   if (!active_request.allow_rrt) {

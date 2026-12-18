@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "curobo_robot_runtime/scene.h"
 #include "scene_runtime.h"
+#include "mesh_prune.h"
 
 #include <cuda_runtime_api.h>
 
@@ -273,6 +274,38 @@ void test_mesh_if_available() {
   check(scene.obstacle_count(ObstacleType::MESH) == 1);
   scene.clear();
   check(scene.add_mesh(mesh).valid());
+
+  using curobo::robot::detail::MeshGrid;
+  curobo::robot::detail::SceneRuntime runtime(config);
+  const auto view = runtime.device_view().meshes;
+  const auto id = [&] { return download<uint64_t, 1>(view.mesh_ids)[0]; };
+  const auto old = runtime.add_voxel_mesh(mesh, 1., {{.5, .5, .5}});
+  const auto original = id();
+  check(original != 0);
+  runtime.set_obstacle_layers(old, 2U);
+  runtime.set_obstacle_enabled(old, false);
+  runtime.clear();
+  check(download<int, 1>(view.count)[0] == 0);
+  check(id() == 0);
+  auto moved = mesh;
+  moved.vertices[0][0] = .125F;
+  runtime.add_voxel_mesh(moved, 1., {{.5, .5, .5}});
+  check(id() != original);
+  runtime.clear();
+  runtime.add_voxel_mesh(mesh, .5, {{.25, .25, .25}});
+  check(id() == original);
+  check(download<uint8_t, 1>(view.enabled)[0] == 1);
+  check(download<uint32_t, 1>(view.obstacle_layers)[0] == 1U);
+  check(download<MeshGrid, 1>(view.grid)[0].inv_pitch == 2.F);
+  runtime.clear();
+  std::swap(mesh.triangles[0][1], mesh.triangles[0][2]);
+  runtime.add_voxel_mesh(mesh, 1., {{.5, .5, .5}});
+  check(id() != original);
+  runtime.clear();
+  mesh.pose.position[0] = 1.F;
+  runtime.add_voxel_mesh(mesh, 1., {{.5, .5, .5}});
+  check(download<MeshGrid, 1>(view.grid)[0].prefix == nullptr);
+  check(download<float, 8>(view.inverse_poses)[0] == -1.F);
 }
 
 }  // namespace

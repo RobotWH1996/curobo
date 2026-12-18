@@ -4,6 +4,8 @@
 
 #include "attachment_runtime.h"
 #include "cuda_check.h"
+#include "mesh_prune.h"
+#include "mesh_query.h"
 #include "curobo_robot_runtime/scene.h"
 #include "rollout_runtime.h"
 #include "rollout_streams.h"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -219,7 +222,7 @@ struct IkModelParameters {
   curobo_robot_runtime::DeviceBuffer seed_positions_;
   std::shared_ptr<RobotCollisionModel> collision_;
   curobo_robot_runtime::DeviceBuffer self_collision_padding_;
-  curobo_robot_runtime::DeviceBuffer self_collision_pairs_;
+  curobo_robot_runtime::SelfCollisionPairs self_collision_pairs_;
   curobo_robot_runtime::DeviceBuffer position_bounds_;
   curobo_robot_runtime::DeviceBuffer velocity_bounds_;
 };
@@ -257,7 +260,10 @@ IkModelParameters::IkModelParameters(const std::string& artifact_directory,
                                              "sphere_collision_mask"));
   if (manifest_.num_self_collision_pairs > 0) {
     load(manifest_.self_collision_padding, "self_collision_padding", &self_collision_padding_);
-    load(manifest_.self_collision_pairs, "self_collision_pairs", &self_collision_pairs_);
+    self_collision_pairs_.load(manifest_.self_collision, link_sphere_map,
+        curobo_robot_runtime::load_tensor_data(artifact_directory, manifest_.self_collision_pairs,
+                                               "self_collision_pairs"),
+        manifest_.num_links, manifest_.num_spheres);
   }
   load(manifest_.position_bounds, "ik_position_bounds", &position_bounds_);
   load(manifest_.velocity_bounds, "ik_velocity_bounds", &velocity_bounds_);
@@ -547,6 +553,8 @@ void IkRuntime::load_kernels() {
               &collision_cylinder_kernel_);
   load_kernel(artifact_directory_, manifest_.collision_mesh,
               &collision_mesh_kernel_);
+  if (scene_ && scene_->device_view().meshes.capacity)
+    load_kernel(artifact_directory_, manifest_.compact_mesh_sweep, &compact_mesh_sweep_);
   load_kernel(artifact_directory_, manifest_.collision_voxel,
               &collision_voxel_kernel_);
   load_kernel(artifact_directory_, manifest_.self_collision,
@@ -584,6 +592,13 @@ void IkRuntime::allocate_workspace() {
   allocate_float(&link_jacobian_, max_evaluations * links * 6 * dof);
   allocate_float(&global_cumulative_, max_evaluations * manifest_.num_links * 12);
   allocate_float(&robot_spheres_, max_evaluations * spheres * 4);
+  if (scene_ && scene_->device_view().meshes.capacity && spheres) {
+    const auto n = checked_product(max_evaluations, spheres, "IK mesh queries");
+    if (n >= static_cast<size_t>(std::numeric_limits<int>::max()))
+      throw std::invalid_argument("IK mesh query index exceeds int32 range");
+    allocate_float(&mesh_queries_, n * 4);
+    if (!manifest_.compact_mesh_sweep.cubin.empty()) mesh_queue_.allocate((n + 1) * sizeof(int));
+  }
   allocate_float(&zero_link_position_gradient_, max_evaluations * links * 3);
   allocate_float(&zero_link_quaternion_gradient_, max_evaluations * links * 4);
   allocate_float(&scaled_jacobian_, max_evaluations * residuals * dof);
@@ -851,9 +866,25 @@ void IkRuntime::launch_collision(int problems, bool optimizer_cost,
         if (kernel_manifest.cubin.empty()) {
           return;
         }
+        auto input = robot_spheres_.ptr();
+        if constexpr (std::is_same_v<std::decay_t<decltype(obstacle_data)>, MeshDataWarp>) {
+          if (!view.meshes.capacity) return;
+          if (!manifest_.compact_mesh_sweep.cubin.empty()) {
+            enqueue_mesh_queries(view.meshes, obstacle_data, compact_mesh_sweep_, manifest_.compact_mesh_sweep,
+                                 mesh_queue_, mesh_queries_.ptr(), model_->collision_->sphere_collision_mask.ptr(),
+                                 input, weight, activation_distance, 0, collision_distance_.ptr(),
+                                 collision_gradient_.ptr(), problems, 1, manifest_.num_spheres,
+                                 kernel_manifest.block_dim, overwrite, stream);
+            overwrite = false;
+            return;
+          }
+          prune_mesh_spheres(view.meshes.grid, input, activation_distance, mesh_queries_.ptr(),
+                             problems, manifest_.num_spheres, stream);
+          input = mesh_queries_.ptr();
+        }
         launch_collision_kernel(kernel, kernel_manifest, obstacle_data, layers,
                                 model_->collision_->sphere_collision_mask.ptr(),
-                                robot_spheres_.ptr(), weight,
+                                input, weight,
                                 activation_distance, scene_indices_.ptr(),
                                 collision_distance_.ptr(),
                                 collision_gradient_.ptr(), problems,
@@ -866,8 +897,10 @@ void IkRuntime::launch_collision(int problems, bool optimizer_cost,
          manifest_.collision_capsule, collision_capsule_kernel_);
   launch(make_capsule_data(view.cylinders), view.cylinders.obstacle_layers,
          manifest_.collision_cylinder, collision_cylinder_kernel_);
-  launch(make_mesh_data(view.meshes), view.meshes.obstacle_layers,
-         manifest_.collision_mesh, collision_mesh_kernel_);
+  // Only specialize our own graphs. Eager calls can be captured externally.
+  if (!config_.use_cuda_graph || scene_->obstacle_count(ObstacleType::MESH) > 0)
+    launch(make_mesh_data(view.meshes), view.meshes.obstacle_layers,
+           manifest_.collision_mesh, collision_mesh_kernel_);
   launch(make_voxel_data(view.voxel_grids), view.voxel_grids.obstacle_layers,
          manifest_.collision_voxel, collision_voxel_kernel_);
   if (overwrite) {
@@ -891,30 +924,8 @@ void IkRuntime::launch_self_collision(int problems, bool optimizer_cost,
   CUdeviceptr padding = model_->self_collision_padding_.ptr();
   CUdeviceptr weight = optimizer_cost ? optimizer_self_collision_weight_.ptr()
                                       : collision_weight_.ptr();
-  CUdeviceptr pairs = model_->self_collision_pairs_.ptr();
-  int batch_size = problems;
-  int horizon = 1;
-  int num_spheres = manifest_.num_spheres;
-  int num_pairs = manifest_.num_self_collision_pairs;
-  std::vector<void*> arguments{
-      &distance,
-      &gradient,
-      &pair_distance,
-      &sparse_index,
-      &spheres,
-      &padding,
-      &weight,
-      &pairs,
-      &batch_size,
-      &horizon,
-      &num_spheres,
-      &num_pairs,
-  };
-  self_collision_kernel_.launch(
-      static_cast<unsigned int>(problems),
-      static_cast<unsigned int>(manifest_.self_collision.block_dim),
-      static_cast<unsigned int>(manifest_.self_collision.shared_memory), stream,
-      arguments);
+  model_->self_collision_pairs_.launch(self_collision_kernel_, manifest_.self_collision,
+      distance, gradient, pair_distance, sparse_index, spheres, padding, weight, problems, 1, stream);
 }
 
 void IkRuntime::launch_kinematics_backward(int problems,
@@ -1388,7 +1399,6 @@ bool IkRuntime::same_graph_request(const IkSolveRequest& left,
                                    const IkSolveRequest& right) {
   return left.goal_positions == right.goal_positions &&
          left.goal_quaternions == right.goal_quaternions &&
-         left.seed_positions == right.seed_positions &&
          left.current_positions == right.current_positions &&
          left.solution == right.solution && left.success == right.success &&
          left.position_error == right.position_error &&
@@ -1413,7 +1423,8 @@ void IkRuntime::destroy_graph(GraphCache* cache) noexcept {
 void IkRuntime::launch_graph_stage(GraphCache* cache,
                                    const IkSolveRequest& request,
                                    bool lm_stage) const {
-  if (cache->initialized && same_graph_request(cache->request, request)) {
+  const bool has_mesh = scene_ && scene_->obstacle_count(ObstacleType::MESH) > 0;
+  if (cache->initialized && cache->has_mesh == has_mesh && same_graph_request(cache->request, request)) {
     CRR_CUDA_CHECK(cudaGraphLaunch(cache->executable, request.stream));
     cache->last_stream = request.stream;
     return;
@@ -1449,6 +1460,7 @@ void IkRuntime::launch_graph_stage(GraphCache* cache,
     throw;
   }
   cache->request = request;
+  cache->has_mesh = has_mesh;
   cache->initialized = true;
   CRR_CUDA_CHECK(cudaGraphLaunch(cache->executable, request.stream));
   cache->last_stream = request.stream;
@@ -1522,6 +1534,9 @@ bool IkRuntime::solve(const IkSolveRequest& request, uint8_t* host_success,
   CRR_CU_CHECK(cuMemsetD32Async(seed_offset_.ptr(),
                                request.seed_offset % manifest_.num_seed_samples, 1,
                                reinterpret_cast<CUstream>(request.stream)));
+  // Only initialization reads the caller's seed pointer. Keep this launch
+  // outside capture so switching seed sources can reuse both solve graphs.
+  initialize_lm(request, reinterpret_cast<CUstream>(request.stream));
   if (!config_.use_cuda_graph) {
     return solve_eager(request, reinterpret_cast<CUstream>(request.stream),
                        host_success, host_success_count);
@@ -1549,7 +1564,7 @@ bool IkRuntime::solve_eager(const IkSolveRequest& request, CUstream stream,
   return false;
 }
 
-void IkRuntime::solve_lm(const IkSolveRequest& request, CUstream stream) const {
+void IkRuntime::initialize_lm(const IkSolveRequest& request, CUstream stream) const {
   const int problems = request.batch_size * config_.lm_num_seeds;
 
   const auto initialize_bounds =
@@ -1605,7 +1620,11 @@ void IkRuntime::solve_lm(const IkSolveRequest& request, CUstream stream) const {
                             static_cast<unsigned int>(initialize_block_size),
                             static_cast<unsigned int>(manifest_.initialize.shared_memory),
                             stream, initialize_arguments);
+}
 
+void IkRuntime::solve_lm(const IkSolveRequest& request, CUstream stream) const {
+  const int problems = request.batch_size * config_.lm_num_seeds;
+  const size_t joint_values = static_cast<size_t>(problems) * manifest_.num_dof;
   // Match Python IK staging: pose-only LM produces seeds for collision-aware
   // L-BFGS. Collision kernels are intentionally absent from this LM loop.
   launch_kinematics(joint_position_.ptr(), problems, stream);
@@ -1741,7 +1760,9 @@ void IkRuntime::solve_lbfgs(const IkSolveRequest& request,
   for (int iteration = 0; iteration < config_.lbfgs_iterations; ++iteration) {
     evaluate_lbfgs(search_actions_.ptr(), candidates, request, stream);
     line_search(problems, stream);
-    lbfgs_step(problems, stream);
+    // The last line search has already committed best_action_. No next step
+    // is consumed and the next IK request resets its own history.
+    if (iteration + 1 < config_.lbfgs_iterations) lbfgs_step(problems, stream);
   }
   const CUdeviceptr final_joint_position = best_action_.ptr();
 
