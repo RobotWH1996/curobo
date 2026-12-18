@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <cmath>
+
 #include "motion_planner_cuda.h"
 
 namespace curobo::robot::detail {
@@ -196,6 +198,118 @@ __global__ void write_pose_result_metadata(
   }
 }
 
+constexpr int RRT_THREADS_PER_BLOCK = 128;
+constexpr float RRT_RESOLUTION_TOLERANCE = 1e-6F;
+
+__global__ void rrt_sample_edges(const float* points, const bool* valid,
+                                  int first, int rows, int points_per_edge,
+                                  int dof, float* samples) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= rows * RRT_EDGE_SUBDIVISIONS * dof) return;
+
+  const int sample = index / dof;
+  const int joint = index % dof;
+  const int row = first + sample / RRT_EDGE_SUBDIVISIONS;
+  const int subdivision = sample % RRT_EDGE_SUBDIVISIONS;
+  const float value = points[row * dof + joint];
+  const bool has_previous = row % points_per_edge != 0 && valid[row] && valid[row - 1];
+  if (subdivision == 0 || !has_previous) {
+    samples[index] = value;
+  } else {
+    const float previous = points[(row - 1) * dof + joint];
+    const float fraction = static_cast<float>(subdivision) / RRT_EDGE_SUBDIVISIONS;
+    samples[index] = fmaf(fraction, value - previous, previous);
+  }
+}
+
+__global__ void rrt_reduce_edge_feasibility(
+    const float* points, const bool* valid, const uint8_t* violations,
+    int first, int rows, int points_per_edge, int dof, float resolution,
+    uint8_t* feasible) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= rows) return;
+
+  const int row = first + index;
+  bool accepted = valid[row];
+  for (int sample = 0; sample < RRT_EDGE_SUBDIVISIONS && accepted; ++sample) {
+    accepted = violations[index * RRT_EDGE_SUBDIVISIONS + sample] == 0U;
+  }
+  if (accepted && row % points_per_edge != 0) {
+    accepted = valid[row - 1];
+    for (int joint = 0; joint < dof && accepted; ++joint) {
+      const float delta = fabsf(points[row * dof + joint] -
+                               points[(row - 1) * dof + joint]);
+      accepted = isfinite(delta) &&
+                 delta / RRT_EDGE_SUBDIVISIONS <= resolution + RRT_RESOLUTION_TOLERANCE;
+    }
+  }
+  feasible[row] = accepted ? 1U : 0U;
+}
+
+__global__ void rrt_invert_violations(uint8_t* flags, int count) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index < count) flags[index] = flags[index] == 0U ? 1U : 0U;
+}
+
+__global__ void rrt_setup_shortcuts(
+    const float* raw_path, const int32_t* path_count,
+    const int32_t* pair_sources, const int32_t* pair_destinations,
+    int plans, int dof, int path_capacity, int raw_path_capacity,
+    int edge_capacity, int state_capacity, float resolution,
+    int32_t* edge_offsets, int32_t* edge_steps, bool* edge_tested,
+    int32_t* status) {
+  const int plan = blockIdx.x * blockDim.x + threadIdx.x;
+  if (plan >= plans) return;
+
+  const int raw_count = path_count[plan];
+  const int path_offset = plan * raw_path_capacity;
+  const int state_capacity_per_plan = state_capacity / plans;
+  const int state_offset = plan * state_capacity_per_plan;
+  const bool fits_path = raw_count <= path_capacity && raw_count <= raw_path_capacity;
+  int used = 0;
+  int tested = 0;
+  int overflow = 0;
+  for (int edge = 0; edge < edge_capacity; ++edge) {
+    const int flat = plan * edge_capacity + edge;
+    edge_offsets[flat] = -1;
+    edge_steps[flat] = 0;
+    edge_tested[flat] = false;
+
+    const int source = pair_sources[edge];
+    const int destination = pair_destinations[edge];
+    if (!fits_path || source < 0 || source >= destination || destination >= raw_count)
+      continue;
+
+    float max_delta = 0.0F;
+    bool finite = true;
+    for (int joint = 0; joint < dof && finite; ++joint) {
+      const float delta = fabsf(raw_path[(path_offset + destination) * dof + joint] -
+                               raw_path[(path_offset + source) * dof + joint]);
+      finite = isfinite(delta);
+      max_delta = fmaxf(max_delta, delta);
+    }
+    if (!finite) continue;
+
+    // The existing shortcut fill kernel places only interior samples.
+    const float required_steps = fmaxf(ceilf(max_delta / resolution) - 1.0F, 0.0F);
+    if (required_steps > state_capacity_per_plan - used) {
+      ++overflow;
+      continue;
+    }
+    const int steps = static_cast<int>(required_steps);
+    edge_offsets[flat] = state_offset + used;
+    edge_steps[flat] = steps;
+    edge_tested[flat] = true;
+    used += steps;
+    ++tested;
+  }
+  status[plan * 5] = 0;
+  status[plan * 5 + 1] = used;
+  status[plan * 5 + 2] = tested;
+  status[plan * 5 + 3] = overflow;
+  status[plan * 5 + 4] = !fits_path;
+}
+
 }  // namespace
 
 cudaError_t launch_prepare_grasp_poses(const GraspPosePreparation& request,
@@ -257,6 +371,58 @@ cudaError_t launch_pose_result_metadata(
       num_seeds, num_dof, planning_attempts, selected_goal_position,
       position_error, orientation_error, output_selected_seed,
       output_planning_attempts, success);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_rrt_sample_edges(const float* points, const bool* valid,
+                                    int first, int rows, int points_per_edge,
+                                    int dof, float* samples, cudaStream_t stream) {
+  if (rows > 0) {
+    const int values = rows * RRT_EDGE_SUBDIVISIONS * dof;
+    rrt_sample_edges<<<(values + RRT_THREADS_PER_BLOCK - 1) / RRT_THREADS_PER_BLOCK,
+                       RRT_THREADS_PER_BLOCK, 0, stream>>>(
+        points, valid, first, rows, points_per_edge, dof, samples);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t launch_rrt_reduce_edge_feasibility(
+    const float* points, const bool* valid, const uint8_t* violations,
+    int first, int rows, int points_per_edge, int dof, float resolution,
+    uint8_t* feasible, cudaStream_t stream) {
+  if (rows > 0) {
+    rrt_reduce_edge_feasibility<<<
+        (rows + RRT_THREADS_PER_BLOCK - 1) / RRT_THREADS_PER_BLOCK,
+        RRT_THREADS_PER_BLOCK, 0, stream>>>(
+        points, valid, violations, first, rows, points_per_edge, dof, resolution, feasible);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t launch_rrt_invert_violations(uint8_t* flags, int count,
+                                         cudaStream_t stream) {
+  if (count > 0) {
+    rrt_invert_violations<<<(count + RRT_THREADS_PER_BLOCK - 1) / RRT_THREADS_PER_BLOCK,
+                            RRT_THREADS_PER_BLOCK, 0, stream>>>(flags, count);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t launch_rrt_setup_shortcuts(
+    const float* raw_path, const int32_t* path_count,
+    const int32_t* pair_sources, const int32_t* pair_destinations,
+    int plans, int dof, int path_capacity, int raw_path_capacity,
+    int edge_capacity, int state_capacity, float resolution,
+    int32_t* edge_offsets, int32_t* edge_steps, bool* edge_tested,
+    int32_t* status, cudaStream_t stream) {
+  if (!(resolution > 0.0F) || !std::isfinite(resolution)) return cudaErrorInvalidValue;
+  if (plans > 0) {
+    rrt_setup_shortcuts<<<(plans + RRT_THREADS_PER_BLOCK - 1) / RRT_THREADS_PER_BLOCK,
+                           RRT_THREADS_PER_BLOCK, 0, stream>>>(
+        raw_path, path_count, pair_sources, pair_destinations, plans, dof,
+        path_capacity, raw_path_capacity, edge_capacity, state_capacity, resolution,
+        edge_offsets, edge_steps, edge_tested, status);
+  }
   return cudaGetLastError();
 }
 

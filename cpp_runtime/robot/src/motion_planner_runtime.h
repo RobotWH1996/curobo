@@ -48,7 +48,8 @@ class MotionPlannerRuntime final {
   void update_link_inertial(const LinkInertialUpdate& update);
   void update_links_inertial(const LinkInertialUpdates& updates) const;
   void plan(const MotionPlanningRequest& request, bool reset_rrt_samples,
-            bool allow_retained_rrt_seed = true) const;
+            bool allow_retained_rrt_seed = true,
+            const MotionPlanner::SeedProposal* proposal = nullptr, bool more_endpoints = false) const;
   void plan_pose(const PoseMotionPlanningRequest &request,
                  const WaypointMotionPlanningRequest *waypoints = nullptr) const;
   void plan_pose_waypoints(const WaypointMotionPlanningRequest &request) const;
@@ -76,6 +77,7 @@ class MotionPlannerRuntime final {
     cudaGraph_t graph{nullptr};
     cudaGraphExec_t executable{nullptr};
     TrajectoryOptimizationRequest request{};
+    unsigned obstacle_types{0};
   };
 
   struct TrajoptGraphCache final {
@@ -92,7 +94,8 @@ class MotionPlannerRuntime final {
   bool plan_impl(const MotionPlanningRequest& request,
                  bool activate_repaired_seeds,
                  TrajoptGraphCache* graph_cache,
-                 bool allow_retained_rrt_seed = true) const;
+                 bool allow_retained_rrt_seed = true,
+                 const MotionPlanner::SeedProposal* proposal = nullptr, bool more_endpoints = false) const;
   void plan_pose_impl(const PoseMotionPlanningRequest &request, TrajoptGraphCache *graph_cache,
                       const WaypointMotionPlanningRequest *waypoints = nullptr) const;
   void set_rrt_outputs(const MotionPlanningRequest& request, bool used_rrt,
@@ -129,8 +132,8 @@ class MotionPlannerRuntime final {
   const Scene* scene_handle_{nullptr};
   MotionPlanningConfig config_;
   curobo_robot_runtime::MotionPlanningManifest manifest_;
-  std::unique_ptr<RrtRuntime> rrt_;
   std::unique_ptr<TrajectoryOptimizerRuntime> trajectory_optimizer_;
+  std::unique_ptr<RrtRuntime> rrt_;
   std::unique_ptr<TrajectorySeedFitter> seed_fitter_;
   std::unique_ptr<InverseKinematics> inverse_kinematics_;
   std::unique_ptr<InverseKinematics> grasp_inverse_kinematics_;
@@ -143,6 +146,7 @@ class MotionPlannerRuntime final {
   mutable curobo_robot_runtime::DeviceBuffer rrt_success_;
   mutable curobo_robot_runtime::DeviceBuffer rrt_iterations_;
   mutable curobo_robot_runtime::DeviceBuffer dense_path_;
+  mutable curobo_robot_runtime::DeviceBuffer probe_violations_;
   mutable curobo_robot_runtime::DeviceBuffer fitted_seed_knots_;
   mutable curobo_robot_runtime::DeviceBuffer fitted_seed_starts_;
   mutable curobo_robot_runtime::DeviceBuffer fitted_seed_start_velocities_;

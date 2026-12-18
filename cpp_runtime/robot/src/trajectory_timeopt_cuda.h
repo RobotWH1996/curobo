@@ -63,10 +63,24 @@ cudaError_t launch_timeopt_times(const float* duration, int batch, int capacity,
                                  int32_t* counts, const uint8_t* timeopt_success,
                                  const uint8_t* seed_valid, const uint8_t* pose_valid,
                                  TimeOptOverflowSample* overflow, cudaStream_t stream);
+// Device views of the same validated batch, including its padded row stride.
+struct TimeOptGeometry {
+  const float* positions;
+  const float* transforms;
+  const int16_t* joints;
+  const int16_t* parents;
+  const int16_t* tools;
+  int dof, horizon, links, tool_count;
+};
+
+cudaError_t launch_spread_direct_seeds(float* path, const float* starts, const float* goals,
+                                      int batch, int steps, int dof, cudaStream_t stream,
+                                      const float* velocity = nullptr, const float* acceleration = nullptr);
+
 cudaError_t launch_timeopt_rank(
     const uint8_t* timeopt_success, const int32_t* violation,
     const int32_t* counts, const uint8_t* seed_valid, const uint8_t* pose_valid,
-    const float* duration, int batch, uint8_t* success, float* rank,
+    const float* duration, TimeOptGeometry geometry, int batch, uint8_t* success, float* rank,
     TimeOptOverflowSample* report, cudaStream_t stream);
 cudaError_t launch_timeopt_output(
     TrajectoryTimeOptSamples samples, const float* timing_controls,

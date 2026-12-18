@@ -86,17 +86,19 @@ __global__ void moving_reference_margin(float *dt, const float *velocity, const 
 
 __global__ void iteration_count(int32_t *value, int increment) { *value += increment; }
 
-__global__ void dense_horizon_condition(cudaGraphConditionalHandle compact,
+__global__ void dense_horizon_condition(cudaGraphConditionalHandle small,
+                                         cudaGraphConditionalHandle compact,
                                          cudaGraphConditionalHandle full,
                                          const int32_t *counts, int seeds,
                                          int compact_horizon) {
-  bool fits = true;
+  int needed = 0;
   for (int seed = 0; seed < seeds; ++seed) {
     const int count = counts[seed];
-    fits = fits && count > 0 && count < compact_horizon;
+    needed = max(needed, count > 0 ? count : compact_horizon);
   }
-  cudaGraphSetConditional(compact, fits ? 1U : 0U);
-  cudaGraphSetConditional(full, fits ? 0U : 1U);
+  cudaGraphSetConditional(small, needed < compact_horizon / 2);
+  cudaGraphSetConditional(compact, needed >= compact_horizon / 2 && needed < compact_horizon);
+  cudaGraphSetConditional(full, needed >= compact_horizon);
 }
 
 __global__ void optimization_condition(cudaGraphConditionalHandle handle, const int32_t *native,
@@ -273,9 +275,9 @@ __global__ void validate_tool_path(const float *positions, const float *quaterni
 }  // namespace
 
 cudaError_t launch_dense_horizon_condition(
-    cudaGraphConditionalHandle compact, cudaGraphConditionalHandle full,
+    cudaGraphConditionalHandle small, cudaGraphConditionalHandle compact, cudaGraphConditionalHandle full,
     const int32_t *counts, int seeds, int compact_horizon, cudaStream_t stream) {
-  dense_horizon_condition<<<1, 1, 0, stream>>>(compact, full, counts, seeds, compact_horizon);
+  dense_horizon_condition<<<1, 1, 0, stream>>>(small, compact, full, counts, seeds, compact_horizon);
   return cudaGetLastError();
 }
 

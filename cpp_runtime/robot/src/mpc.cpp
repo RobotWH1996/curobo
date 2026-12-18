@@ -49,7 +49,9 @@ class MpcRuntime final {
     // finalization would replace that acceptance with a retimed trajectory.
     optimizer_config.enable_timeopt = false;
     optimizer_config.trajectory_dt = config.trajectory_dt;
-    optimizer_config.collision_activation_distance = config.collision_activation_distance;
+    optimizer_config.environment_clearance = source.config_.trajectory_optimization.environment_clearance;
+    optimizer_config.collision_activation_distance =
+        config.collision_activation_distance + optimizer_config.environment_clearance;
     optimizer_ = std::make_unique<TrajectoryOptimizerRuntime>(
         source.artifact_directory_, optimizer_config, source.scene_handle_,
         source.trajectory_optimizer_->collision_);

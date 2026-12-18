@@ -63,6 +63,8 @@ struct IkKernelManifest {
   int shared_memory{0};
   int block_dim{0};
   int max_obstacles{0};
+  int num_collision_links{0};
+  int num_link_pairs{0};
 };
 
 struct RolloutKernelProfile {
@@ -182,6 +184,7 @@ struct IkManifest {
   IkKernelManifest collision_cylinder;
   IkKernelManifest collision_mesh;
   IkKernelManifest collision_voxel;
+  IkKernelManifest compact_mesh_sweep;
   IkKernelManifest self_collision;
 };
 
@@ -256,6 +259,7 @@ struct TrajectoryOptimizationManifest {
   IkKernelManifest collision_cylinder;
   IkKernelManifest collision_mesh;
   IkKernelManifest collision_voxel;
+  IkKernelManifest compact_mesh_sweep;
   IkKernelManifest metrics_collision_cuboid;
   IkKernelManifest metrics_collision_capsule;
   IkKernelManifest metrics_collision_cylinder;
@@ -439,6 +443,21 @@ class KernelModule {
  private:
   CUmodule module_{nullptr};
   CUfunction function_{nullptr};
+};
+
+// One immutable layout per solver/model. The FK sphere coordinates, radii
+// and attachment slots remain live inputs on every invocation.
+class SelfCollisionPairs {
+ public:
+  void load(const IkKernelManifest& kernel, const std::vector<uint8_t>& map,
+            const std::vector<uint8_t>& pairs, int links, int spheres);
+  void launch(const KernelModule& module, const IkKernelManifest& kernel,
+              CUdeviceptr distance, CUdeviceptr gradient, CUdeviceptr pair_distance,
+              CUdeviceptr sparse, CUdeviceptr spheres, CUdeviceptr padding,
+              CUdeviceptr weight, int batch, int horizon, CUstream stream) const;
+ private:
+  int spheres_{0}, pairs_{0}, links_{0}, groups_{0};
+  DeviceBuffer locations_, indices_, offsets_, link_pairs_, pair_offsets_;
 };
 
 class RobotRuntimeImpl {

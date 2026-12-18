@@ -18,12 +18,14 @@ class SceneRuntime;
 struct RobotCollisionModel;
 class RolloutRuntime;
 class RolloutStreams;
+class TrajectoryOptimizerRuntime;
 
 class RrtRuntime final {
  public:
   RrtRuntime(std::string artifact_directory, const RrtConfig& config,
              const Scene* scene,
-             std::shared_ptr<RobotCollisionModel> collision = nullptr);
+             std::shared_ptr<RobotCollisionModel> collision = nullptr,
+             const TrajectoryOptimizerRuntime* configuration_validator = nullptr);
   ~RrtRuntime();
 
   RrtRuntime(const RrtRuntime&) = delete;
@@ -81,6 +83,10 @@ class RrtRuntime final {
                           CUstream stream) const;
   void classify_states(CUdeviceptr positions, int states, CUdeviceptr feasible,
                        CUstream stream) const;
+  void validate_search_edges(int states, int points_per_edge, CUstream stream) const;
+  void validate_shortcut_states(int states, CUstream stream) const;
+  void validate_selected_paths(std::vector<int32_t>& counts, std::vector<uint8_t>& success,
+                               cudaStream_t stream) const;
   void nearest(CUdeviceptr tree_nodes, CUdeviceptr tree_count,
                CUdeviceptr desired, CUdeviceptr starts, CUdeviceptr parents,
                int plans, int queries_per_plan, CUstream stream) const;
@@ -123,6 +129,11 @@ class RrtRuntime final {
   curobo_robot_runtime::RrtManifest manifest_;
   std::shared_ptr<RobotCollisionModel> collision_;
   std::unique_ptr<RolloutRuntime> rollout_;
+  // Owned by the integrated planner and kept alive for captured RRT stages.
+  const TrajectoryOptimizerRuntime* configuration_validator_;
+  int validation_capacity_{0};
+  mutable curobo_robot_runtime::DeviceBuffer validation_samples_;
+  mutable curobo_robot_runtime::DeviceBuffer validation_violations_;
 
   curobo_robot_runtime::DeviceBuffer position_lower_;
   curobo_robot_runtime::DeviceBuffer position_upper_;
@@ -133,7 +144,7 @@ class RrtRuntime final {
   curobo_robot_runtime::DeviceBuffer shortcut_pair_destinations_;
   curobo_robot_runtime::DeviceBuffer shortcut_edge_lookup_;
   curobo_robot_runtime::DeviceBuffer self_collision_padding_;
-  curobo_robot_runtime::DeviceBuffer self_collision_pairs_;
+  curobo_robot_runtime::SelfCollisionPairs self_collision_pairs_;
   curobo_robot_runtime::DeviceBuffer collision_weight_;
   curobo_robot_runtime::DeviceBuffer collision_activation_distance_;
   curobo_robot_runtime::DeviceBuffer scene_indices_;

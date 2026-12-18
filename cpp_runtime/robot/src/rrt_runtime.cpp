@@ -5,9 +5,11 @@
 #include "attachment_runtime.h"
 #include "cuda_check.h"
 #include "curobo_robot_runtime/scene.h"
+#include "motion_planner_cuda.h"
 #include "rollout_runtime.h"
 #include "rollout_streams.h"
 #include "scene_runtime.h"
+#include "trajectory_optimizer_runtime.h"
 #include "warp_abi.h"
 
 #include <algorithm>
@@ -26,6 +28,8 @@ namespace curobo::robot::detail {
 namespace {
 
 constexpr int MAX_RRT_PLANS = 128;
+// Upper bound per joint in the integrated search, including selected shortcuts.
+constexpr float RRT_EDGE_RESOLUTION = .008F;
 constexpr uint32_t CUBOID_COLLISION_BIT = 1U << 0U;
 constexpr uint32_t CAPSULE_COLLISION_BIT = 1U << 1U;
 constexpr uint32_t CYLINDER_COLLISION_BIT = 1U << 2U;
@@ -188,12 +192,14 @@ void launch_collision_kernel(
 
 RrtRuntime::RrtRuntime(std::string artifact_directory, const RrtConfig& config,
                        const Scene* scene,
-                       std::shared_ptr<RobotCollisionModel> collision)
+                       std::shared_ptr<RobotCollisionModel> collision,
+                       const TrajectoryOptimizerRuntime* configuration_validator)
     : artifact_directory_(std::move(artifact_directory)),
       config_(config),
       scene_(scene == nullptr ? nullptr : scene->runtime_.get()),
       robot_(artifact_directory_, config.device_ordinal),
-      manifest_(curobo_robot_runtime::load_rrt_manifest(artifact_directory_)) {
+      manifest_(curobo_robot_runtime::load_rrt_manifest(artifact_directory_)),
+      configuration_validator_(configuration_validator) {
   CRR_CUDA_CHECK(cudaSetDevice(config_.device_ordinal));
   const auto rollout_manifest =
       std::filesystem::path(artifact_directory_) / "robot_rollout_manifest.json";
@@ -421,8 +427,10 @@ void RrtRuntime::load_constants() {
   if (manifest_.num_self_collision_pairs > 0) {
     load(manifest_.self_collision_padding, "self_collision_padding",
          &self_collision_padding_);
-    load(manifest_.self_collision_pairs, "self_collision_pairs",
-         &self_collision_pairs_);
+    self_collision_pairs_.load(manifest_.self_collision, link_sphere_map,
+        curobo_robot_runtime::load_tensor_data(artifact_directory_, manifest_.self_collision_pairs,
+                                               "self_collision_pairs"),
+        manifest_.num_links, manifest_.num_spheres);
   }
   collision_weight_.upload(as_bytes(std::vector<float>{1.0F}));
   collision_activation_distance_.upload(
@@ -544,6 +552,13 @@ void RrtRuntime::allocate_workspace() {
   growth_status_.allocate(5 * plans * sizeof(int64_t));
   allocate_float(&terminal_positions_, 2 * plans * dof);
   state_feasible_.allocate(max_states * sizeof(bool));
+  if (configuration_validator_) {
+    validation_capacity_ = configuration_validator_->info().interpolation_buffer_size;
+    if (validation_capacity_ < RRT_EDGE_SUBDIVISIONS)
+      throw std::invalid_argument("configuration validation capacity is too small for RRT edges");
+    allocate_float(&validation_samples_, static_cast<size_t>(validation_capacity_) * dof);
+    validation_violations_.allocate(validation_capacity_ * sizeof(uint8_t));
+  }
   active_plans_.allocate(plans * sizeof(bool));
   direct_point_count_.allocate(sizeof(int32_t));
   direct_terminal_feasible_.allocate(2 * plans * sizeof(bool));
@@ -808,21 +823,8 @@ void RrtRuntime::launch_self_collision(int states, CUstream stream) const {
   CUdeviceptr spheres = robot_spheres_.ptr();
   CUdeviceptr padding = self_collision_padding_.ptr();
   CUdeviceptr weight = collision_weight_.ptr();
-  CUdeviceptr pairs = self_collision_pairs_.ptr();
-  int batch_size = states;
-  int horizon = 1;
-  int num_spheres = manifest_.num_spheres;
-  int num_pairs = manifest_.num_self_collision_pairs;
-  std::vector<void*> arguments{
-      &distance, &gradient, &pair_distance, &sparse_index, &spheres, &padding,
-      &weight,   &pairs,    &batch_size,    &horizon,      &num_spheres,
-      &num_pairs,
-  };
-  self_collision_kernel_.launch(
-      static_cast<unsigned int>(states),
-      static_cast<unsigned int>(manifest_.self_collision.block_dim),
-      static_cast<unsigned int>(manifest_.self_collision.shared_memory), stream,
-      arguments);
+  self_collision_pairs_.launch(self_collision_kernel_, manifest_.self_collision,
+      distance, gradient, pair_distance, sparse_index, spheres, padding, weight, states, 1, stream);
 }
 
 void RrtRuntime::evaluate_positions(CUdeviceptr positions, int states,
@@ -898,6 +900,41 @@ void RrtRuntime::classify_states(CUdeviceptr positions, int states,
       static_cast<unsigned int>(manifest_.classify_states.block_dim),
       static_cast<unsigned int>(manifest_.classify_states.shared_memory), stream,
       arguments);
+}
+
+void RrtRuntime::validate_search_edges(int states, int points_per_edge, CUstream stream) const {
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  const auto* points = reinterpret_cast<const float*>(line_points_.ptr());
+  const auto* valid = reinterpret_cast<const bool*>(line_valid_.ptr());
+  auto* samples = reinterpret_cast<float*>(validation_samples_.ptr());
+  auto* violations = reinterpret_cast<uint8_t*>(validation_violations_.ptr());
+  auto* feasible = reinterpret_cast<uint8_t*>(state_feasible_.ptr());
+  const int rows_per_batch = validation_capacity_ / RRT_EDGE_SUBDIVISIONS;
+  for (int first = 0; first < states;) {
+    const int rows = std::min(rows_per_batch, states - first);
+    CRR_CUDA_CHECK(launch_rrt_sample_edges(
+        points, valid, first, rows, points_per_edge, manifest_.num_dof, samples, cuda_stream));
+    configuration_validator_->enqueue_configuration_validation(
+        samples, rows * RRT_EDGE_SUBDIVISIONS, violations, cuda_stream, true);
+    CRR_CUDA_CHECK(launch_rrt_reduce_edge_feasibility(
+        points, valid, violations, first, rows, points_per_edge, manifest_.num_dof,
+        RRT_EDGE_RESOLUTION, feasible, cuda_stream));
+    first += rows;
+  }
+}
+
+void RrtRuntime::validate_shortcut_states(int states, CUstream stream) const {
+  const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  const auto* positions = reinterpret_cast<const float*>(shortcut_packed_states_.ptr());
+  auto* feasible = reinterpret_cast<uint8_t*>(state_feasible_.ptr());
+  for (int first = 0; first < states;) {
+    const int count = std::min(validation_capacity_, states - first);
+    configuration_validator_->enqueue_configuration_validation(
+        positions + static_cast<size_t>(first) * manifest_.num_dof, count, feasible + first,
+        cuda_stream, true);
+    CRR_CUDA_CHECK(launch_rrt_invert_violations(feasible + first, count, cuda_stream));
+    first += count;
+  }
 }
 
 void RrtRuntime::nearest(CUdeviceptr tree_nodes, CUdeviceptr tree_count,
@@ -1020,7 +1057,11 @@ void RrtRuntime::run_edges(CUdeviceptr starts, CUdeviceptr desired, int edges,
       static_cast<unsigned int>(manifest_.steer_edges.shared_memory), stream,
       steer_arguments);
 
-  evaluate_positions(line_points_.ptr(), states, stream);
+  if (configuration_validator_) {
+    validate_search_edges(states, manifest_.fixed_steer_steps, stream);
+  } else {
+    evaluate_positions(line_points_.ptr(), states, stream);
+  }
   auto world_cost =
       array_1d(world_collision_cost_.ptr(), states, sizeof(float));
   auto self_cost = array_1d(self_collision_cost_.ptr(), states, sizeof(float));
@@ -1049,7 +1090,7 @@ void RrtRuntime::run_edges(CUdeviceptr starts, CUdeviceptr desired, int edges,
   uint8_t mask_plans = use_plan_mask ? 1U : 0U;
   float similarity_threshold = manifest_.similarity_threshold;
   uint8_t effort_active = config_.check_effort_limits ? 1U : 0U;
-  uint8_t use_precomputed_feasible = 0U;
+  uint8_t use_precomputed_feasible = configuration_validator_ ? 1U : 0U;
   const auto evaluate_bounds =
       warp_tiled_bounds_2d(edges, manifest_.evaluate_edges.block_dim);
   std::vector<void*> evaluate_arguments{
@@ -1205,8 +1246,12 @@ void RrtRuntime::run_direct_edges(int plans, CUstream stream) const {
           manifest_.interpolate_direct_edges.shared_memory),
       stream, interpolate_arguments);
 
-  evaluate_positions(line_points_.ptr(), states, stream);
-  classify_states(line_points_.ptr(), states, state_feasible_.ptr(), stream);
+  if (configuration_validator_) {
+    validate_search_edges(states, manifest_.direct_steer_steps, stream);
+  } else {
+    evaluate_positions(line_points_.ptr(), states, stream);
+    classify_states(line_points_.ptr(), states, state_feasible_.ptr(), stream);
+  }
 
   auto feasible = array_1d(state_feasible_.ptr(), states, sizeof(bool));
   auto plan_active = array_1d(active_plans_.ptr(), plans, sizeof(bool));
@@ -1369,11 +1414,26 @@ void RrtRuntime::run_shortcut_stage(int plans, CUstream stream) const {
       &edge_tested,
       &status,
   };
-  shortcut_setup_kernel_.launch(
-      grid_for(plans, manifest_.shortcut_setup.block_dim),
-      static_cast<unsigned int>(manifest_.shortcut_setup.block_dim),
-      static_cast<unsigned int>(manifest_.shortcut_setup.shared_memory), stream,
-      setup_arguments);
+  if (configuration_validator_) {
+    CRR_CUDA_CHECK(launch_rrt_setup_shortcuts(
+        reinterpret_cast<const float*>(shortcut_raw_path_.ptr()),
+        reinterpret_cast<const int32_t*>(shortcut_path_count_.ptr()),
+        reinterpret_cast<const int32_t*>(shortcut_pair_sources_.ptr()),
+        reinterpret_cast<const int32_t*>(shortcut_pair_destinations_.ptr()),
+        plans, manifest_.num_dof, path_capacity, raw_path_capacity, edge_capacity,
+        state_capacity, RRT_EDGE_RESOLUTION,
+        reinterpret_cast<int32_t*>(shortcut_edge_offsets_.ptr()),
+        reinterpret_cast<int32_t*>(shortcut_edge_steps_.ptr()),
+        reinterpret_cast<bool*>(shortcut_edge_tested_.ptr()),
+        reinterpret_cast<int32_t*>(shortcut_status_.ptr()),
+        reinterpret_cast<cudaStream_t>(stream)));
+  } else {
+    shortcut_setup_kernel_.launch(
+        grid_for(plans, manifest_.shortcut_setup.block_dim),
+        static_cast<unsigned int>(manifest_.shortcut_setup.block_dim),
+        static_cast<unsigned int>(manifest_.shortcut_setup.shared_memory),
+        stream, setup_arguments);
+  }
 
   auto packed_states = array_2d(shortcut_packed_states_.ptr(), state_capacity,
                                 manifest_.num_dof, sizeof(float));
@@ -1394,9 +1454,13 @@ void RrtRuntime::run_shortcut_stage(int plans, CUstream stream) const {
       static_cast<unsigned int>(manifest_.shortcut_fill_edges.shared_memory),
       stream, fill_arguments);
 
-  evaluate_positions(shortcut_packed_states_.ptr(), state_capacity, stream);
-  classify_states(shortcut_packed_states_.ptr(), state_capacity,
-                  state_feasible_.ptr(), stream);
+  if (configuration_validator_) {
+    validate_shortcut_states(state_capacity, stream);
+  } else {
+    evaluate_positions(shortcut_packed_states_.ptr(), state_capacity, stream);
+    classify_states(shortcut_packed_states_.ptr(), state_capacity,
+                    state_feasible_.ptr(), stream);
+  }
 
   auto feasible = array_1d(state_feasible_.ptr(), state_capacity, sizeof(bool));
   auto edge_visible =
@@ -1625,6 +1689,84 @@ void RrtRuntime::finish_direct(
   CRR_CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
 }
 
+void RrtRuntime::validate_selected_paths(std::vector<int32_t>& counts,
+                                         std::vector<uint8_t>& success,
+                                         cudaStream_t stream) const {
+  // Check the reconstructed connector as well as the selected shortcuts before
+  // returning a seed. Only completed paths are copied, never individual tree edges.
+  const int dof = manifest_.num_dof;
+  const size_t stride = static_cast<size_t>(manifest_.max_path_nodes) * dof;
+  std::vector<float> paths(success.size() * stride);
+  CRR_CUDA_CHECK(cudaMemcpyAsync(paths.data(),
+      reinterpret_cast<const void*>(shortcut_output_path_.ptr()),
+      paths.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+  CRR_CUDA_CHECK(cudaMemcpyAsync(counts.data(),
+      reinterpret_cast<const void*>(shortcut_path_count_.ptr()),
+      counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+  CRR_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  std::vector<float> samples;
+  std::vector<size_t> offsets{0};
+  for (size_t plan = 0; plan < success.size(); ++plan) {
+    const auto* q = paths.data() + plan * stride;
+    const int count = counts[plan];
+    if (success[plan] && count >= 2 && count <= manifest_.max_path_nodes &&
+        std::all_of(q, q + static_cast<size_t>(count) * dof,
+                    [](float position) { return std::isfinite(position); })) {
+      const size_t start = samples.size();
+      samples.insert(samples.end(), q, q + dof);
+      for (int edge = 1; edge < count; ++edge) {
+        const auto* from = q + static_cast<size_t>(edge - 1) * dof;
+        const auto* to = from + dof;
+        float span = 0.F;
+        for (int joint = 0; joint < dof; ++joint)
+          span = std::max(span, std::abs(to[joint] - from[joint]));
+        const double subdivisions =
+            std::ceil(static_cast<double>(span) / RRT_EDGE_RESOLUTION);
+        if (!std::isfinite(subdivisions) ||
+            subdivisions > std::numeric_limits<int>::max()) {
+          samples.resize(start);
+          success[plan] = 0U;
+          break;
+        }
+        const int steps = std::max(1, static_cast<int>(subdivisions));
+        for (int step = 1; step < steps; ++step) {
+          const float alpha = static_cast<float>(step) / steps;
+          for (int joint = 0; joint < dof; ++joint)
+            samples.push_back(from[joint] + alpha * (to[joint] - from[joint]));
+        }
+        samples.insert(samples.end(), to, to + dof);
+      }
+    } else {
+      success[plan] = 0U;
+    }
+    offsets.push_back(samples.size() / dof);
+  }
+
+  std::vector<uint8_t> violations(offsets.back());
+  auto* device_samples = reinterpret_cast<float*>(validation_samples_.ptr());
+  auto* device_violations = reinterpret_cast<uint8_t*>(validation_violations_.ptr());
+  for (size_t first = 0; first < violations.size();) {
+    const int count = static_cast<int>(
+        std::min(static_cast<size_t>(validation_capacity_), violations.size() - first));
+    CRR_CUDA_CHECK(cudaMemcpyAsync(device_samples, samples.data() + first * dof,
+        static_cast<size_t>(count) * dof * sizeof(float), cudaMemcpyHostToDevice, stream));
+    configuration_validator_->enqueue_configuration_validation(
+        device_samples, count, device_violations, stream, true);
+    CRR_CUDA_CHECK(cudaMemcpyAsync(violations.data() + first, device_violations,
+        static_cast<size_t>(count) * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
+    first += count;
+  }
+  CRR_CUDA_CHECK(cudaStreamSynchronize(stream));
+  for (size_t plan = 0; plan < success.size(); ++plan) {
+    if (std::any_of(violations.begin() + offsets[plan], violations.begin() + offsets[plan + 1],
+                    [](uint8_t flag) { return flag != 0U; })) {
+      success[plan] = 0U;
+    }
+    if (!success[plan]) counts[plan] = 0;
+  }
+}
+
 bool RrtRuntime::finalize_paths(const RrtRequest& request, int plans,
                                 int iterations, CUstream stream) const {
   const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
@@ -1636,17 +1778,24 @@ bool RrtRuntime::finalize_paths(const RrtRequest& request, int plans,
       request.path, reinterpret_cast<const void*>(shortcut_output_path_.ptr()),
       path_values * sizeof(float), cudaMemcpyDeviceToDevice, cuda_stream));
   CRR_CUDA_CHECK(cudaMemcpyAsync(
-      request.path_count,
-      reinterpret_cast<const void*>(shortcut_path_count_.ptr()),
-      static_cast<size_t>(plans) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
-      cuda_stream));
-  CRR_CUDA_CHECK(cudaMemcpyAsync(
-      request.success, reinterpret_cast<const void*>(shortcut_success_.ptr()),
-      static_cast<size_t>(plans) * sizeof(uint8_t), cudaMemcpyDeviceToDevice,
-      cuda_stream));
-  CRR_CUDA_CHECK(cudaMemcpyAsync(
       success.data(), reinterpret_cast<const void*>(shortcut_success_.ptr()),
       success.size(), cudaMemcpyDeviceToHost, cuda_stream));
+  std::vector<int32_t> checked_counts;
+  if (configuration_validator_) {
+    checked_counts.resize(plans);
+    validate_selected_paths(checked_counts, success, cuda_stream);
+    CRR_CUDA_CHECK(cudaMemcpyAsync(request.path_count, checked_counts.data(),
+        checked_counts.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cuda_stream));
+    CRR_CUDA_CHECK(cudaMemcpyAsync(request.success, success.data(), success.size(),
+        cudaMemcpyHostToDevice, cuda_stream));
+  } else {
+    CRR_CUDA_CHECK(cudaMemcpyAsync(
+        request.path_count, reinterpret_cast<const void*>(shortcut_path_count_.ptr()),
+        static_cast<size_t>(plans) * sizeof(int32_t), cudaMemcpyDeviceToDevice, cuda_stream));
+    CRR_CUDA_CHECK(cudaMemcpyAsync(
+        request.success, reinterpret_cast<const void*>(shortcut_success_.ptr()),
+        success.size(), cudaMemcpyDeviceToDevice, cuda_stream));
+  }
   const std::vector<int32_t> iteration_counts(static_cast<size_t>(plans),
                                                iterations);
   CRR_CUDA_CHECK(cudaMemcpyAsync(
@@ -1855,6 +2004,16 @@ void RrtRuntime::plan(const RrtRequest& request) const {
       diagnostics_.trees_connected = true;
       if (finalize_paths(request, plans, iteration + 1, stream)) {
         return;
+      }
+      if (configuration_validator_) {
+        // Finalization rejected all connections. Resume the search from the
+        // existing trees without replaying those stale connection indices.
+        CRR_CUDA_CHECK(cudaMemsetAsync(
+            reinterpret_cast<void*>(connection_indices_.ptr()), 0xff,
+            static_cast<size_t>(2 * plans) * sizeof(int64_t), cuda_stream));
+        CRR_CUDA_CHECK(cudaMemcpyAsync(
+            reinterpret_cast<void*>(active_plans_.ptr()), active.data(), active.size(),
+            cudaMemcpyHostToDevice, cuda_stream));
       }
     }
   }

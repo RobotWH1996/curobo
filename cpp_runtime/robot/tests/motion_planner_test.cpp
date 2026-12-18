@@ -296,6 +296,15 @@ int main(int argc, char** argv) {
     if (success_value != 1 || used_rrt_value != 0) {
       throw std::runtime_error("direct motion-planning graph replay failed");
     }
+    bool proposed = false;
+    direct_planner.plan_with_seed_proposal(request, [&] {
+      proposed = true;
+      return std::vector<float>{};
+    }, true);
+    success.download(&success_value);
+    used_rrt.download(&used_rrt_value);
+    if (proposed || success_value != 1 || used_rrt_value != 0)
+      throw std::runtime_error("successful straight solve must not evaluate the link proposal");
     velocity.download(velocity_host.data());
     acceleration.download(acceleration_host.data());
     for (int joint = 0; joint < info.num_dof; ++joint) {

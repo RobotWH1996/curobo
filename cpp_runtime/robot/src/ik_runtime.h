@@ -58,6 +58,7 @@ class IkRuntime final {
   bool solve_eager(const IkSolveRequest& request, CUstream stream,
                    uint8_t* host_success,
                    std::size_t host_success_count) const;
+  void initialize_lm(const IkSolveRequest& request, CUstream stream) const;
   void solve_lm(const IkSolveRequest& request, CUstream stream) const;
   void solve_lbfgs(const IkSolveRequest& request, CUstream stream) const;
   void finalize_solution(CUdeviceptr joint_position,
@@ -73,6 +74,7 @@ class IkRuntime final {
     cudaGraphExec_t executable{nullptr};
     IkSolveRequest request{};
     bool initialized{false};
+    bool has_mesh{false};
     cudaStream_t last_stream{nullptr};
   };
   void launch_graph_stage(GraphCache* cache, const IkSolveRequest& request,
@@ -137,6 +139,9 @@ class IkRuntime final {
   mutable curobo_robot_runtime::DeviceBuffer link_jacobian_;
   mutable curobo_robot_runtime::DeviceBuffer global_cumulative_;
   mutable curobo_robot_runtime::DeviceBuffer robot_spheres_;
+  mutable curobo_robot_runtime::DeviceBuffer mesh_queries_;
+  mutable curobo_robot_runtime::DeviceBuffer mesh_queue_;
+  curobo_robot_runtime::KernelModule compact_mesh_sweep_;
   mutable curobo_robot_runtime::DeviceBuffer zero_link_position_gradient_;
   mutable curobo_robot_runtime::DeviceBuffer zero_link_quaternion_gradient_;
   mutable curobo_robot_runtime::DeviceBuffer scaled_jacobian_;

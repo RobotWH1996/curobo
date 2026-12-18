@@ -59,6 +59,8 @@ struct TrajectoryOptimizationConfig {
   float interpolation_dt{0.F};
   /** Optional dense interpolation buffer size; zero uses the artifact value. */
   int interpolation_buffer_size{0};
+  /** Additional separation for scene obstacles in metres. Does not affect self pairs. */
+  float environment_clearance{0.F};
 };
 
 /** Borrowed executable trajectory for the selected timeopt seed.

@@ -3,6 +3,7 @@
 #include "scene_runtime.h"
 
 #include "cuda_check.h"
+#include "mesh_prune.h"
 
 #if defined(CUROBO_ROBOT_HAS_WARP_MESH)
 #include "warp_mesh_backend.h"
@@ -389,7 +390,19 @@ struct MeshStorage {
   DeviceBuffer enabled;
   DeviceBuffer obstacle_layers;
   DeviceBuffer count;
-  std::vector<std::unique_ptr<MeshResource>> resources;
+  std::vector<std::shared_ptr<MeshResource>> resources;
+#if defined(CUROBO_ROBOT_HAS_WARP_MESH)
+  struct Surface {
+    CUcontext context{};
+    decltype(Mesh::vertices) vertices;
+    decltype(Mesh::triangles) triangles;
+    std::shared_ptr<MeshResource> resource;
+  };
+  std::array<Surface, 2> recent;
+#endif
+  // The graph captures the descriptor address, not the current frame's allocation.
+  DeviceBuffer grid{sizeof(MeshGrid)};
+  std::unique_ptr<DeviceBuffer> prefix;
 };
 
 struct VoxelStorage {
@@ -498,6 +511,7 @@ class SceneRuntime::Impl final {
             meshes_.count.device_pointer(),
             meshes_.capacity,
             0.1F,
+            meshes_.grid.device_pointer(),
         },
         VoxelDeviceView{
             voxels_.params.device_pointer(),
@@ -592,7 +606,58 @@ class SceneRuntime::Impl final {
                              StorageKind::CYLINDER, slot, bounds);
   }
 
-  ObstacleHandle add_mesh(const Mesh& mesh) {
+  ObstacleHandle add_voxel_mesh(const Mesh& mesh, double pitch,
+                                const std::vector<std::array<double, 3>>& centers) {
+    const auto handle = add_mesh(mesh, true);
+    if (meshes_.loaded != 1 || centers.empty() || !std::isfinite(pitch) || pitch <= 0. ||
+        mesh.pose.position != Pose{}.position || mesh.pose.quaternion != Pose{}.quaternion)
+      return handle;
+    const auto bounds = validate_mesh(mesh);
+    MeshGrid g{};
+    g.inv_pitch = static_cast<float>(1. / pitch);
+    size_t size = 1;
+    float extent = 1.f;
+    for (int k = 0; k < 3; ++k) {
+      const double n = (double(bounds.upper[k]) - bounds.lower[k]) / pitch;
+      if (!(n >= .5 && n < (1<<22))) return handle;
+      g.cells[k] = static_cast<int>(std::round(n));
+      g.origin[k] = bounds.lower[k];
+      extent = std::max({extent, std::abs(bounds.upper[k]), std::abs(bounds.lower[k])});
+      size *= g.cells[k] + 1;
+      if (size > (1<<22)) return handle;
+    }
+    g.guard = 32.f * std::numeric_limits<float>::epsilon() * extent;
+    if (g.guard >= pitch * .25) return handle;
+    const int dy = g.cells[2]+1, dx = (g.cells[1]+1)*dy;
+    std::vector<int> values(size);
+    for (const auto& center : centers) {
+      int cell[3];
+      for (int k = 0; k < 3; ++k) {
+        const double x = (center[k] - g.origin[k]) / pitch;
+        if (!(x >= 0 && x < g.cells[k])) return handle;
+        cell[k] = static_cast<int>(x)+1;
+        if (std::abs(x - cell[k] + .5)*pitch > g.guard) return handle;
+      }
+      values[cell[0]*dx + cell[1]*dy + cell[2]] = 1;
+    }
+    // 3-D summed-volume table. Box emptiness is exact, including thin walls.
+    for (int x=1; x<=g.cells[0]; ++x)
+      for (int y=1; y<=g.cells[1]; ++y) {
+        int line=0;
+        for (int z=1; z<=g.cells[2]; ++z) {
+          const int i=x*dx+y*dy+z;
+          line += values[i];
+          values[i] = line + values[i-dx] + values[i-dy] - values[i-dx-dy];
+        }
+      }
+    meshes_.prefix = std::make_unique<DeviceBuffer>(size*sizeof(int));
+    meshes_.prefix->upload(values.data(), size*sizeof(int));
+    g.prefix = static_cast<const int*>(meshes_.prefix->pointer());
+    meshes_.grid.upload(&g, sizeof(g));
+    return handle;
+  }
+
+  ObstacleHandle add_mesh(const Mesh& mesh, bool voxel_surface = false) {
     const auto pose = validate_pose(mesh.pose);
     const auto bounds = validate_mesh(mesh);
     activate_device();
@@ -602,23 +667,44 @@ class SceneRuntime::Impl final {
       throw std::runtime_error(mesh_backend_error_);
     }
 
-    const auto vertex_bytes = checked_bytes(mesh.vertices.size(), sizeof(mesh.vertices.front()));
-    const auto index_bytes = checked_bytes(mesh.triangles.size(), sizeof(mesh.triangles.front()));
-    auto resource = std::make_unique<MeshResource>(vertex_bytes, index_bytes);
-    resource->vertices.upload(mesh.vertices.data(), vertex_bytes);
-    resource->indices.upload(mesh.triangles.data(), index_bytes);
     CUcontext context = nullptr;
     CRR_CU_CHECK(cuCtxGetCurrent(&context));
     if (context == nullptr) {
       throw std::runtime_error("CUDA context is not active while creating a mesh");
     }
-    resource->mesh_id = mesh_backend_->create_mesh(
-        reinterpret_cast<void*>(context), resource->vertices.pointer(),
-        static_cast<int>(mesh.vertices.size()), resource->indices.pointer(),
-        static_cast<int>(mesh.triangles.size()));
-    resource->backend = mesh_backend_.get();
+    // Only the immutable local BVH is reusable. Slots, poses, layers and the
+    // occupancy prefix are rebuilt from the current request even on a hit.
+    std::shared_ptr<MeshResource> resource;
+    auto& recent = meshes_.recent;
+    if (voxel_surface) {
+      for (auto& entry : recent) {
+        if (entry.context == context && entry.vertices == mesh.vertices &&
+            entry.triangles == mesh.triangles) {
+          resource = entry.resource;
+          if (&entry != &recent.front()) std::swap(recent.front(), entry);
+          break;
+        }
+      }
+    }
+    if (!resource) {
+      const auto vertex_bytes = checked_bytes(mesh.vertices.size(), sizeof(mesh.vertices.front()));
+      const auto index_bytes = checked_bytes(mesh.triangles.size(), sizeof(mesh.triangles.front()));
+      resource = std::make_shared<MeshResource>(vertex_bytes, index_bytes);
+      resource->vertices.upload(mesh.vertices.data(), vertex_bytes);
+      resource->indices.upload(mesh.triangles.data(), index_bytes);
+      resource->mesh_id = mesh_backend_->create_mesh(
+          reinterpret_cast<void*>(context), resource->vertices.pointer(),
+          static_cast<int>(mesh.vertices.size()), resource->indices.pointer(),
+          static_cast<int>(mesh.triangles.size()));
+      resource->backend = mesh_backend_.get();
+      if (voxel_surface) {
+        recent.back() = {context, mesh.vertices, mesh.triangles, resource};
+        std::swap(recent.front(), recent.back());
+      }
+    }
 
     const int slot = meshes_.loaded;
+    if (slot != 0) meshes_.grid.clear();
     meshes_.mesh_ids.upload(&resource->mesh_id, sizeof(resource->mesh_id),
                             checked_bytes(static_cast<size_t>(slot), sizeof(uint64_t)));
     const std::array<float, SMALL_PARAM_STRIDE> dimensions{
@@ -640,6 +726,7 @@ class SceneRuntime::Impl final {
     return register_obstacle(mesh.name, ObstacleType::MESH, StorageKind::MESH, slot,
                              bounds);
 #else
+    (void)voxel_surface;
     (void)pose;
     (void)bounds;
     throw std::runtime_error(
@@ -739,6 +826,7 @@ class SceneRuntime::Impl final {
                               entry.local_bounds, pose);
         return;
       case StorageKind::MESH:
+        meshes_.grid.clear();
         write_pose_and_bounds(meshes_.inverse_poses, meshes_.world_bounds, entry.slot,
                               entry.local_bounds, pose);
         return;
@@ -809,6 +897,8 @@ class SceneRuntime::Impl final {
     cylinders_.enabled.clear();
     meshes_.enabled.clear();
     meshes_.mesh_ids.clear();
+    meshes_.grid.clear();
+    meshes_.prefix.reset();
     voxels_.enabled.clear();
     cuboids_.write_count();
     capsules_.write_count();
@@ -1074,6 +1164,11 @@ ObstacleHandle SceneRuntime::add_sphere(const Sphere& sphere) {
 
 ObstacleHandle SceneRuntime::add_mesh(const Mesh& mesh) {
   return impl_->add_mesh(mesh);
+}
+
+ObstacleHandle SceneRuntime::add_voxel_mesh(const Mesh& mesh, double pitch,
+                                           const std::vector<std::array<double, 3>>& centers) {
+  return impl_->add_voxel_mesh(mesh, pitch, centers);
 }
 
 ObstacleHandle SceneRuntime::add_voxel_grid(const VoxelGrid& voxel_grid) {

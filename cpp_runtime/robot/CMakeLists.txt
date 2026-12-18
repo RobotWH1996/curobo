@@ -53,6 +53,7 @@ add_library(curobo_robot_runtime SHARED
   src/rrt.cpp
   src/rrt_runtime.cpp
   src/scene.cpp
+  src/mesh_prune.cu
   src/grasp_collision_runtime.cpp
   src/scene_runtime.cpp
   src/sphere_fit.cpp
@@ -103,6 +104,11 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(curobo_trajectory_quality_test tests/trajectory_quality_test.cu)
+  target_include_directories(curobo_trajectory_quality_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(curobo_trajectory_quality_test PRIVATE curobo_robot_runtime)
+  add_test(NAME curobo_trajectory_quality_test COMMAND curobo_trajectory_quality_test)
+  set_tests_properties(curobo_trajectory_quality_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(curobo_pose_calibration_test tests/pose_calibration_test.cpp)
   target_link_libraries(curobo_pose_calibration_test PRIVATE curobo_calibration_runtime)
   set(CUROBO_CALIBRATION_TEST_KERNELS "" CACHE PATH "Target-exported calibration kernels for GPU tests")
@@ -179,6 +185,12 @@ if(BUILD_TESTING)
 
   add_executable(curobo_robot_rrt_test tests/rrt_test.cpp)
   target_link_libraries(curobo_robot_rrt_test PRIVATE curobo_robot_runtime)
+
+  add_executable(curobo_robot_rrt_edge_validation_test tests/rrt_edge_validation_test.cpp)
+  target_include_directories(curobo_robot_rrt_edge_validation_test PRIVATE src)
+  target_link_libraries(curobo_robot_rrt_edge_validation_test PRIVATE curobo_robot_runtime)
+  add_test(NAME curobo_robot_rrt_edge_validation_test COMMAND curobo_robot_rrt_edge_validation_test)
+  set_tests_properties(curobo_robot_rrt_edge_validation_test PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(curobo_robot_motion_test tests/motion_planner_test.cpp)
   target_link_libraries(curobo_robot_motion_test PRIVATE curobo_robot_runtime)

@@ -501,7 +501,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link1" />
     <limit effort="108" lower="-3.1067" upper="3.1067" velocity="3.0543261909900763" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="0 0 -0.001896876190945" xyz="0 0 0" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link1">
@@ -529,7 +529,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link2" />
     <limit effort="108" lower="-2.0944" upper="2.0944" velocity="3.0543261909900763" />
     <axis xyz="0 1 0" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.1745" />
+    <origin rpy="-0.0001500834331494 -0.0058530313938145 8.7843803690408e-07" xyz="-2.346e-06 0.00014245499839565 0.17449997862023" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link2">
@@ -557,7 +557,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link3" />
     <limit effort="66" lower="-3.1067" upper="3.1067" velocity="4.71238898038469" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.332" />
+    <origin rpy="0.00085992723528843 4.8965054799677e-06 -0.005694029859557" xyz="-1.0134e-05 -0.00028547448729939 0.33196970325436" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link3">
@@ -587,7 +587,7 @@
     
     <axis xyz="0 1 0" />
     
-    <origin rpy="0 0 0" xyz="0.0105 0.0 0.0" />
+    <origin rpy="0.00025848172886734 0.011098722875619 2.8687582437536e-06" xyz="0.0104569 -0.00027951299066363 -7.2244552846451e-08" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link4">
@@ -615,7 +615,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link5" />
     <limit effort="19" lower="-3.1067" upper="3.1067" velocity="4.1887902047863905" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="-0.0105 0.0 0.278" />
+    <origin rpy="8.8732521857241e-05 -5.5431719214738e-08 0.00062470569670703" xyz="-0.010452332 -2.4684582414501e-05 0.27819087090484" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link5">
@@ -643,7 +643,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link6" />
     <limit effort="19" lower="-1.0472" upper="1.0472" velocity="4.1887902047863905" />
     <axis xyz="0 1 0" />
-    <origin rpy="0.0 0.0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="0.00031886352148354 0.007645955451747 2.4379926084802e-06" xyz="9.4172e-05 -9.1734995336743e-05 -2.9250089637406e-08" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link6">
@@ -671,7 +671,7 @@
     <child link="AR5-5_08R-W4C1C5-ZY2_link7" />
     <limit effort="19" lower="-1.5708" upper="1.5708" velocity="4.1887902047863905" />
     <axis xyz="1 0 0" />
-    <origin rpy="0.0 0.0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="-0.0010226407686209 0 0" xyz="0 0 0" />
   </joint>
   
   <link name="AR5-5_08R-W4C1C5-ZY2_link7">
@@ -735,7 +735,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link1" />
     <limit effort="108" lower="-3.1067" upper="3.1067" velocity="3.0543261909900763" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="0 0 0.0012113981272242" xyz="0 0 0" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link1">
@@ -763,7 +763,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link2" />
     <limit effort="108" lower="-2.0944" upper="2.0944" velocity="3.0543261909900763" />
     <axis xyz="0 1 0" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.1745" />
+    <origin rpy="-0.00050763029368805 -0.0022463257243539 1.1403021261289e-06" xyz="0.000160555 -7.0521990913691e-05 0.17450003579901" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link2">
@@ -791,7 +791,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link3" />
     <limit effort="66" lower="-3.1067" upper="3.1067" velocity="4.71238898038469" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="0.0 0.0 0.332" />
+    <origin rpy="-0.001200725008294 -4.6894193028724e-06 -0.0039054680919583" xyz="0.000163747 0.0003984990487754 0.33187933575426" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link3">
@@ -821,7 +821,7 @@
     
     <axis xyz="0 1 0" />
     
-    <origin rpy="0 0 0" xyz="0.0105 0.0 0.0" />
+    <origin rpy="0.00095242864552139 -0.0064685886998055 -6.1608280721701e-06" xyz="0.010434572 -0.00024575488853999 -2.3405916948065e-07" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link4">
@@ -849,7 +849,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link5" />
     <limit effort="19" lower="-3.1067" upper="3.1067" velocity="4.1887902047863905" />
     <axis xyz="0 0 1" />
-    <origin rpy="0 0 0" xyz="-0.0105 0.0 0.278" />
+    <origin rpy="-0.00020755310185052 -7.765738401222e-07 -0.0037415495033727" xyz="-0.010433028 5.7848523073961e-05 0.27871478099664" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link5">
@@ -877,7 +877,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link6" />
     <limit effort="19" lower="-1.0472" upper="1.0472" velocity="4.1887902047863905" />
     <axis xyz="0 1 0" />
-    <origin rpy="0.0 0.0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="-0.001918326714032 -0.00066688908011714 1.2793126121382e-06" xyz="0.000259004 0.00043163220580076 -8.2801242258726e-07" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link6">
@@ -905,7 +905,7 @@
     <child link="AR5-5_08L-W4C1C5-ZY2_link7" />
     <limit effort="19" lower="-1.5708" upper="1.5708" velocity="4.1887902047863905" />
     <axis xyz="1 0 0" />
-    <origin rpy="0.0 0.0 0" xyz="0.0 0.0 0.0" />
+    <origin rpy="-0.00021331414117845 0 0" xyz="0 0 0" />
   </joint>
   
   <link name="AR5-5_08L-W4C1C5-ZY2_link7">
@@ -1016,7 +1016,7 @@
   <joint name="left_arm_ee_joint" type="fixed">
     <parent link="left_gripper_base" />
     <child link="left_arm_ee_link" />
-    <!-- TCP 80 mm beyond the jaw midpoint along gripper +Y. Frame is rotated 180 deg clockwise about parent +Y. -->
+    <!-- TCP 50 mm beyond the jaw midpoint along gripper +Y. Frame is rotated 180 deg clockwise about parent +Y. -->
      <origin xyz="0 0.3265 0.011975" rpy="0 -3.141592653589793 0" />
   </joint>
 
@@ -1092,13 +1092,13 @@
   <joint name="right_arm_ee_joint" type="fixed">
     <parent link="right_gripper_base" />
     <child link="right_arm_ee_link" />
-    <!-- TCP 80 mm beyond the jaw midpoint along gripper +Y. Frame is rotated 180 deg clockwise about parent +Y. -->
+    <!-- TCP 50 mm beyond the jaw midpoint along gripper +Y. Frame is rotated 180 deg clockwise about parent +Y. -->
      <origin xyz="0 0.3265 0.011975" rpy="0 -3.141592653589793 0" />
   </joint>
   <link name="camera_01_link" />
   <joint name="head_rgbd_to_camera" type="fixed">
     <parent link="HeadRGBD_link" />
     <child link="camera_01_link" />
-    <origin xyz="0.000603406772 0.005280766085 0.009227070425" rpy="-0.027263683163 0.000379187009 -0.002541512911" />
+    <origin xyz="0.004853995898 0.012436561872 0.018037410356" rpy="-0.021378794453 0.120347032179 0.021889022405" />
   </joint>
 </robot>

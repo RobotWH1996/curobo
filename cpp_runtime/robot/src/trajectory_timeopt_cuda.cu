@@ -93,19 +93,126 @@ __global__ void prepare_times(const float* duration, int batch, int capacity,
   }
 }
 
-__global__ void rank_timeopt(
-    const uint8_t* timeopt_success, const int32_t* violation, const int32_t* counts,
-    const uint8_t* seed_valid, const uint8_t* pose_valid, const float* duration,
-    int batch, uint8_t* success, float* rank, TimeOptOverflowSample* report) {
-  const int seed = blockIdx.x * blockDim.x + threadIdx.x;
-  if (seed >= batch) return;
+// Keep one straight path per endpoint. Phase shifts are monotone in t:
+// |shift| < 1 guarantees d(t + shift*t*(1-t))/dt > 0 on [0,1].
+__global__ void spread_direct_seeds(float* path, const float* starts, const float* goals, int steps,
+                                    int dof, const float* v, const float* a) {
+  const int seed = blockIdx.x + 1;
+  const int base = seed * dof;
+  int copies = 0;
+  for (int prev = 0; prev < seed; ++prev) {
+    bool same = true;
+    for (int j = 0; j < dof; ++j) {
+      if ((v && v[base + j] != 0.f) || (a && a[base + j] != 0.f)) return;
+      same &=
+          starts[prev * dof + j] == starts[base + j] && goals[prev * dof + j] == goals[base + j];
+    }
+    copies += same;
+  }
+  if (!copies) return;
+  // If all moving joints share parity, a phase shift merely retimes the
+  // same line. Separate the longest excursion in that degenerate case.
+  int dominant = 0;
+  unsigned moving = 0;
+  for (int j = 0; j < dof; ++j) {
+    if (starts[base + j] != goals[base + j]) moving |= 1u << (j % 2);
+    if (fabsf(goals[base + j] - starts[base + j]) >
+        fabsf(goals[base + dominant] - starts[base + dominant])) dominant = j;
+  }
+  constexpr float SHIFT = .55f;
+  for (int i = threadIdx.x; i < steps * dof; i += blockDim.x) {
+    const int k = i / dof, j = i % dof;
+    if (k == 0 || k == steps - 1) continue;
+    const float t = float(k) / (steps - 1);
+    const bool advance = moving == 3 ? ((j + copies) % 2 != 0)
+                                     : ((j == dominant) == (copies % 2 != 0));
+    const float phase = (advance ? SHIFT : -SHIFT) / ((copies + 1) / 2);
+    path[seed * steps * dof + i] =
+        starts[base + j] + (goals[base + j] - starts[base + j]) * (t + phase * t * (1.f - t));
+  }
+}
+
+__device__ __forceinline__ float warp_sum(float value) {
+  for (int offset = 16; offset; offset /= 2) value += __shfl_down_sync(0xffffffffu, value, offset);
+  return value;
+}
+
+__device__ __forceinline__ float translation_distance(const float* p, const float* q) {
+  const float x = p[3] - q[3], y = p[7] - q[7], z = p[11] - q[11];
+  return sqrtf(x * x + y * y + z * z);
+}
+
+// Resolve a serial chain from each tool, skipping locked joints. A full
+// chain contributes its middle joint origin and distal three joint motions.
+__device__ __forceinline__ float quality_cost(TimeOptGeometry g, int seed, int count) {
+  const int lane = threadIdx.x;
+  const int base = seed * g.horizon;
+  const float* q = g.positions + base * g.dof;
+  float travel = 0.f, reverse = 0.f, elbow = 0.f;
+  for (int t = lane + 1; t < count; t += 32)
+    for (int j = 0; j < g.dof; ++j) travel += fabsf(q[t * g.dof + j] - q[(t - 1) * g.dof + j]);
+  int arms = 0;
+  float detour = 0.f;
+  const int stride = 12 * g.links;
+  for (int tool = 0; tool < g.tool_count; ++tool) {
+    const float* tcp = g.transforms + base * stride + g.tools[tool] * 12;
+    float distance = 0.f;
+    for (int t = lane + 1; t < count; t += 32)
+      distance += translation_distance(tcp + t * stride, tcp + (t - 1) * stride);
+    // Use the worst excess over the chord so a quiet arm cannot mask a loop.
+    distance = warp_sum(distance);
+    if (lane == 0) {
+      const float extra = distance - translation_distance(tcp, tcp + (count - 1) * stride);
+      detour = isfinite(extra) ? fmaxf(detour, extra) : CUDART_INF_F;
+    }
+    int axes = 0;
+    for (int link = g.tools[tool]; link > 0; link = g.parents[link]) axes += g.joints[link] >= 0;
+    if (axes < 6) continue;
+    ++arms;
+    int depth = 0;
+    for (int link = g.tools[tool]; link > 0; link = g.parents[link]) {
+      const int j = g.joints[link];
+      if (j < 0) continue;
+      if (depth < 3) {
+        const float net = q[(count - 1) * g.dof + j] - q[j];
+        for (int t = lane + 1; t < count; t += 32) {
+          const float step = q[t * g.dof + j] - q[(t - 1) * g.dof + j];
+          reverse += fabsf(step) - copysignf(1.f, net) * step;
+        }
+      }
+      if (depth++ == axes / 2) {
+        for (int t = lane + 1; t < count; t += 32) {
+          const float* p = g.transforms + (base + t) * stride + link * 12;
+          elbow += translation_distance(p, p - stride);
+        }
+        break;
+      }
+    }
+  }
+  // Convert radians and metres to seconds of preference per active arm.
+  constexpr float TRAVEL = .045f, REVERSE = .16f, ELBOW = .45f;
+  return warp_sum(TRAVEL * travel + REVERSE * reverse + ELBOW * elbow) / max(1, arms) +
+         ELBOW * detour;
+}
+
+__global__ void rank_timeopt(const uint8_t* timeopt_success, const int32_t* violation,
+                             const int32_t* counts, const uint8_t* seed_valid,
+                             const uint8_t* pose_valid, const float* duration,
+                             TimeOptGeometry geometry, uint8_t* success, float* rank,
+                             TimeOptOverflowSample* report) {
+  const int seed = blockIdx.x;
   const bool valid = timeopt_success[seed] && violation[seed] == 0 && counts[seed] > 0 &&
-                     seed_valid[seed] && pose_valid[seed] && isfinite(duration[seed]);
-  success[seed] = valid;
-  rank[seed] = valid ? duration[seed] : CUDART_INF_F;
-  report[seed].candidate = {counts[seed], duration[seed], static_cast<uint32_t>(violation[seed]),
-                            seed_valid[seed] != 0U, pose_valid[seed] != 0U,
-                            timeopt_success[seed] != 0U};
+                     counts[seed] <= geometry.horizon && seed_valid[seed] && pose_valid[seed] &&
+                     isfinite(duration[seed]);
+  float cost = 0.f;
+  if (valid && gridDim.x > 1) cost = quality_cost(geometry, seed, counts[seed]);
+  if (threadIdx.x != 0) return;
+  const float score = duration[seed] + cost;
+  success[seed] = valid && isfinite(score);
+  rank[seed] = success[seed] ? score : CUDART_INF_F;
+  report[seed].candidate = {
+      counts[seed],           duration[seed],         static_cast<uint32_t>(violation[seed]),
+      seed_valid[seed] != 0U, pose_valid[seed] != 0U, timeopt_success[seed] != 0U};
 }
 
 __global__ void gather_timeopt(
@@ -186,13 +293,22 @@ cudaError_t launch_timeopt_times(const float* duration, int batch, int capacity,
   return cudaGetLastError();
 }
 
-cudaError_t launch_timeopt_rank(
-    const uint8_t* timeopt_success, const int32_t* violation,
-    const int32_t* counts, const uint8_t* seed_valid, const uint8_t* pose_valid,
-    const float* duration, int batch, uint8_t* success, float* rank,
-    TimeOptOverflowSample* report, cudaStream_t stream) {
-  rank_timeopt<<<(batch + 255) / 256, 256, 0, stream>>>(
-      timeopt_success, violation, counts, seed_valid, pose_valid, duration, batch, success, rank, report);
+cudaError_t launch_spread_direct_seeds(float* path, const float* starts, const float* goals,
+                                       int batch, int steps, int dof, cudaStream_t stream,
+                                       const float* velocity, const float* acceleration) {
+  if (batch < 2) return cudaSuccess;
+  spread_direct_seeds<<<batch - 1, 128, 0, stream>>>(path, starts, goals, steps, dof, velocity,
+                                                     acceleration);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_timeopt_rank(const uint8_t* timeopt_success, const int32_t* violation,
+                                const int32_t* counts, const uint8_t* seed_valid,
+                                const uint8_t* pose_valid, const float* duration,
+                                TimeOptGeometry geometry, int batch, uint8_t* success, float* rank,
+                                TimeOptOverflowSample* report, cudaStream_t stream) {
+  rank_timeopt<<<batch, 32, 0, stream>>>(timeopt_success, violation, counts, seed_valid, pose_valid,
+                                         duration, geometry, success, rank, report);
   return cudaGetLastError();
 }
 

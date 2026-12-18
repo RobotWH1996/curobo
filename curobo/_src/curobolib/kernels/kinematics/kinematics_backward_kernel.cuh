@@ -151,39 +151,57 @@ namespace kinematics{
         const int sphere_config_offset = env_idx * NumSpheres * 4;
         const int batch_sphere_offset = batch * NumSpheres * 4;
 
-        for (int sphere_idx = threadIdx.x; sphere_idx < NumSpheres;
-             sphere_idx += ThreadsPerBlock) {
+        // Accumulate in sphere order per link. Atomic float additions from
+        // different warps can otherwise perturb the next L-BFGS direction.
+        constexpr int WARPS = ThreadsPerBlock / 32;
+        __shared__ float partial[WARPS][NumLinks * WRENCH_STRIDE];
+        const int warp = threadIdx.x / 32;
+        const int lane = threadIdx.x % 32;
+        for (int i = lane; i < NumLinks * WRENCH_STRIDE; i += 32)
+          partial[warp][i] = 0.0f;
+        __syncwarp();
+        for (int tile = warp * 32; tile < NumSpheres; tile += ThreadsPerBlock) {
+          const int sphere_idx = tile + lane;
           const int sphere_offset = sphere_idx * 4;
-          float4 sphere_grad =
-            *(const float4 *)&grad_spheres[batch_sphere_offset + sphere_offset];
-          if (grad_spheres_addend != nullptr) {
+          float4 sphere_grad = make_float4(0.f, 0.f, 0.f, 0.f);
+          if (sphere_idx < NumSpheres)
+            sphere_grad = *(const float4 *)&grad_spheres[batch_sphere_offset + sphere_offset];
+          if (sphere_idx < NumSpheres && grad_spheres_addend != nullptr) {
             const float4 addend = *(const float4 *)&grad_spheres_addend[
               batch_sphere_offset + sphere_offset];
             sphere_grad.x += addend.x;
             sphere_grad.y += addend.y;
             sphere_grad.z += addend.z;
           }
-          if (sphere_grad.x == 0.0f && sphere_grad.y == 0.0f &&
-              sphere_grad.z == 0.0f) {
-            continue;
-          }
-
-          const int link_idx = link_sphere_map[sphere_idx];
+          const bool active = sphere_grad.x != 0.f || sphere_grad.y != 0.f || sphere_grad.z != 0.f;
+          unsigned pending = __ballot_sync(0xffffffffu, active);
+          if (!pending) continue;
+          const int link_idx = active ? link_sphere_map[sphere_idx] : 0;
           float4 sphere_world;
           transform_sphere_float4(
             &global_cumul_mat[batch_matrix_offset + link_idx * MATRIX_STRIDE],
-            &robot_spheres[sphere_config_offset + sphere_offset],
+            &robot_spheres[sphere_config_offset + (active ? sphere_offset : 0)],
             sphere_world);
           const float3 force = make_float3(sphere_grad);
           const float3 moment = cross(make_float3(sphere_world), force);
           const int wrench_offset = link_idx * WRENCH_STRIDE;
-          atomicAdd(&shared_wrench[wrench_offset + 0], moment.x);
-          atomicAdd(&shared_wrench[wrench_offset + 1], moment.y);
-          atomicAdd(&shared_wrench[wrench_offset + 2], moment.z);
-          atomicAdd(&shared_wrench[wrench_offset + 4], force.x);
-          atomicAdd(&shared_wrench[wrench_offset + 5], force.y);
-          atomicAdd(&shared_wrench[wrench_offset + 6], force.z);
+          for (; pending; pending &= pending - 1) {
+            if (lane == __ffs(pending) - 1) {
+              float* w = partial[warp] + wrench_offset;
+              w[0] += moment.x;
+              w[1] += moment.y;
+              w[2] += moment.z;
+              w[4] += force.x;
+              w[5] += force.y;
+              w[6] += force.z;
+            }
+            __syncwarp();
+          }
         }
+        __syncthreads();
+        for (int i = threadIdx.x; i < NumLinks * WRENCH_STRIDE; i += ThreadsPerBlock)
+          for (int k = 0; k < WARPS; ++k) shared_wrench[i] += partial[k][i];
+        __syncthreads();
       }
 
       const int batch_tool_offset = batch * NumToolFrames;

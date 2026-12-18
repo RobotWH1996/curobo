@@ -31,6 +31,7 @@ struct MeshDeviceView {
   CUdeviceptr count{0};
   int capacity{0};
   float max_distance{0.1F};
+  CUdeviceptr grid{0};
 };
 
 struct VoxelDeviceView {
@@ -73,6 +74,8 @@ class SceneRuntime final {
   ObstacleHandle add_cylinder(const Cylinder& cylinder);
   ObstacleHandle add_sphere(const Sphere& sphere);
   ObstacleHandle add_mesh(const Mesh& mesh);
+  ObstacleHandle add_voxel_mesh(const Mesh& mesh, double pitch,
+                                const std::vector<std::array<double, 3>>& centers);
   ObstacleHandle add_voxel_grid(const VoxelGrid& voxel_grid);
   uint64_t voxel_grid_cuda_address(ObstacleHandle handle) const;
   void update_voxel_grid_cuda(ObstacleHandle handle, uint64_t source_esdf_fp16,

@@ -167,6 +167,10 @@ class Scene final {
   /** Upload a triangle mesh, construct its BVH, and return its handle. */
   ObstacleHandle add_mesh(const Mesh& mesh);
 
+  /** Closed union of occupied voxels. Centers must describe the exact source grid. */
+  ObstacleHandle add_voxel_mesh(const Mesh& mesh, double pitch,
+                                const std::vector<std::array<double, 3>>& centers);
+
   /** Add a dense ESDF voxel grid and return its scene-local handle. */
   ObstacleHandle add_voxel_grid(const VoxelGrid& voxel_grid);
 
